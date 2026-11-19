@@ -342,9 +342,13 @@ void led_reset_on_color() {}
 
 const uint8_t kUsbRhPort = 0;
 
-// The BL616 USB controller is high-speed with an on-chip HS PHY, and the
-// DualSense it presents is a high-speed device.
-const uint8_t kUsbSpeed = TUSB_SPEED_HIGH;
+// Full speed, although the BL616 controller and PHY can do high speed: a real
+// DualSense is a full-speed device, and at high speed this driver gave TinyUSB
+// the speed read at the bus reset, before the chirp (full), while the bus ran
+// high speed. TinyUSB then sized the mic's packets for 4 ms frames against a
+// 1 ms descriptor and asserted when the mic stream opened. dcd_bl616.c sets
+// FORCE_FS from this value.
+const uint8_t kUsbSpeed = TUSB_SPEED_FULL;
 
 void board_init() {
     // Nothing before tusb_init(): the USB clock is set up by board_init() in

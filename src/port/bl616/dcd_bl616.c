@@ -24,6 +24,13 @@
  * the USB clock re-applied first: on this board, starting USB before Bluetooth
  * init lost the port during Bluetooth bring-up. GPIO32/33 are never touched
  * (not led out on QFN40); the USB PHY needs no pin mux.
+ *
+ * Speed: the controller runs at the speed TinyUSB is initialised for
+ * (rh_init->speed, port::kUsbSpeed): full speed sets DEV_CTL FORCE_FS and the
+ * full-speed SOF timer, as the SDK driver does without CONFIG_USB_HS. The bus
+ * reset interrupt comes before the high-speed chirp, so at high speed the
+ * speed read there (and given to TinyUSB) is still full speed; this port
+ * therefore runs at full speed, where the two cannot disagree.
  */
 
 #include "tusb_option.h"
@@ -54,6 +61,7 @@
  * the device's state, written to the log ring from the interrupt
  * (ports/bl616_haute/diag_log.c, ring-only lines, safe here). */
 #include "diag_log.h"
+#include "device/usbd.h" /* tud_speed_get(), for the speed TinyUSB was given */
 #define DIAG(stmt) do { stmt; } while (0)
 #else
 #define DIAG(stmt) do { } while (0)
@@ -78,6 +86,7 @@
 #define PDS_REG_PU_USB20_PSW         (1 << 6U)
 
 #define USB_SOF_TIMER_MASK_AFTER_RESET_HS (0x44C)
+#define USB_SOF_TIMER_MASK_AFTER_RESET_FS (0x2710)
 
 #define USB_FIFO_F0  0
 #define USB_FIFO_F1  1
@@ -105,6 +114,9 @@ static ep_state_t ep_out[EP_COUNT];
 static __attribute__((section(".noncacheable"), aligned(4))) uint8_t setup_buf[8];
 
 static volatile bool g_started;
+/* Full speed forced (DEV_CTL FORCE_FS) unless TinyUSB is initialised for high
+ * speed; set by dcd_init(), which runs before bl616_dcd_start(). */
+static volatile bool g_force_fs = true;
 static volatile bool g_want_connected;
 static volatile bool g_int_enabled;
 static volatile bool g_remote_wakeup_pending;
@@ -576,7 +588,11 @@ static void controller_init(void)
     putreg32(regval, BFLB_USB_BASE + USB_DEV_CTL_OFFSET);
 
     regval = getreg32(BFLB_USB_BASE + USB_DEV_CTL_OFFSET);
-    regval &= ~USB_FORCE_FS; /* high speed */
+    if (g_force_fs) {
+        regval |= USB_FORCE_FS;
+    } else {
+        regval &= ~USB_FORCE_FS;
+    }
     putreg32(regval, BFLB_USB_BASE + USB_DEV_CTL_OFFSET);
 
     regval = getreg32(BFLB_USB_BASE + USB_DEV_CTL_OFFSET);
@@ -595,7 +611,7 @@ static void controller_init(void)
 
     regval = getreg32(BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
     regval &= ~USB_SOFMT_MASK;
-    regval |= USB_SOF_TIMER_MASK_AFTER_RESET_HS;
+    regval |= g_force_fs ? USB_SOF_TIMER_MASK_AFTER_RESET_FS : USB_SOF_TIMER_MASK_AFTER_RESET_HS;
     putreg32(regval, BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
 
     /* group 0: SETUP only (the others masked), as the SDK driver */
@@ -701,7 +717,7 @@ void bl616_dcd_poll(void)
 bool dcd_init(uint8_t rhport, const tusb_rhport_init_t *rh_init)
 {
     (void)rhport;
-    (void)rh_init;
+    g_force_fs = !(rh_init != NULL && rh_init->speed == TUSB_SPEED_HIGH);
     ep0_reset_state();
     g_want_connected = true; /* TinyUSB expects a connected device after init */
     return true;
@@ -853,6 +869,23 @@ static bool ep_configure(tusb_desc_endpoint_t const *desc)
                   (unsigned long)getreg32(BFLB_USB_BASE + (in ? USB_DEV_INMPS1_OFFSET : USB_DEV_OUTMPS1_OFFSET) + (ep_idx - 1) * 4),
                   fifo, (unsigned long)getreg32(BFLB_USB_BASE + USB_DEV_FIBC0_OFFSET + 4 * fifo), fifo,
                   (unsigned long)getreg32(BFLB_USB_BASE + USB_VDMA_F0PS1_OFFSET + fifo * 8));
+        if (in && type == 1u) {
+            /* TinyUSB's audiod_calc_tx_packet_sz(), run right after this open,
+             * asserts (ebreak) when its largest packet exceeds the mps. Same
+             * arithmetic, from TinyUSB's own speed (tud_speed_get(), set at the
+             * bus reset) and this descriptor's bInterval; the rate and format
+             * are tusb_config.h's, not the ones TinyUSB parsed. */
+            bool const tusb_fs = tud_speed_get() == TUSB_SPEED_FULL;
+            uint32_t const iv = tusb_fs ? desc->bInterval : (1u << (desc->bInterval ? desc->bInterval - 1 : 0));
+            uint32_t const nominal = (uint32_t)CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE * iv / (tusb_fs ? 1000u : 8000u);
+            uint32_t const max_sz = (nominal + 1u) * CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX * CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_TX;
+            diag_logf("[usb] t=%lu iso IN 0x%02x: TinyUSB speed %s, port %s; tx packet max %lu B (%lu Hz x %u ch x %u B, interval %lu %s) vs mps %u -> %s\r\n",
+                      (unsigned long)bflb_mtimer_get_time_ms(), ep_addr, speed_name(tud_speed_get()), speed_name(port_speed()),
+                      (unsigned long)max_sz, (unsigned long)CFG_TUD_AUDIO_FUNC_1_SAMPLE_RATE,
+                      (unsigned)CFG_TUD_AUDIO_FUNC_1_N_CHANNELS_TX, (unsigned)CFG_TUD_AUDIO_FUNC_1_N_BYTES_PER_SAMPLE_TX,
+                      (unsigned long)iv, tusb_fs ? "frames" : "microframes", mps,
+                      max_sz <= mps ? "fits" : "TOO BIG, TinyUSB will assert");
+        }
     }
 #endif
     return true;
@@ -1025,10 +1058,12 @@ static void diag_usb_setup(const uint8_t *s)
         g_speed_after_reset_pending = false;
         uint32_t const csr = getreg32(BFLB_USB_BASE + USB_OTG_CSR_OFFSET);
         uint32_t const ctl = getreg32(BFLB_USB_BASE + USB_DEV_CTL_OFFSET);
-        diag_logf("[usb] t=%lu first SETUP after the reset: speed now %s (otg_csr=0x%08lx spd_typ=%lu, dev_ctl=0x%08lx hs_en=%lu)\r\n",
-                  (unsigned long)t, speed_name(port_speed()), (unsigned long)csr,
+        diag_logf("[usb] t=%lu first SETUP after the reset: speed now %s, TinyUSB has %s%s (otg_csr=0x%08lx spd_typ=%lu, dev_ctl=0x%08lx hs_en=%lu force_fs=%lu)\r\n",
+                  (unsigned long)t, speed_name(port_speed()), speed_name(tud_speed_get()),
+                  port_speed() == tud_speed_get() ? "" : " -- MISMATCH", (unsigned long)csr,
                   (unsigned long)((csr & USB_SPD_TYP_HOV_POV_MASK) >> USB_SPD_TYP_HOV_POV_SHIFT),
-                  (unsigned long)ctl, (unsigned long)((ctl & USB_HS_EN_HOV) ? 1u : 0u));
+                  (unsigned long)ctl, (unsigned long)((ctl & USB_HS_EN_HOV) ? 1u : 0u),
+                  (unsigned long)((ctl & USB_FORCE_FS) ? 1u : 0u));
     }
     if (type == 0x00 && req == 0x05) {
         diag_logf("[usb] t=%lu SET_ADDRESS %u\r\n", (unsigned long)t, value);
@@ -1428,7 +1463,7 @@ void dcd_int_handler(uint8_t rhport)
 
             uint32_t regval = getreg32(BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
             regval &= ~USB_SOFMT_MASK;
-            regval |= USB_SOF_TIMER_MASK_AFTER_RESET_HS;
+            regval |= g_force_fs ? USB_SOF_TIMER_MASK_AFTER_RESET_FS : USB_SOF_TIMER_MASK_AFTER_RESET_HS;
             putreg32(regval, BFLB_USB_BASE + USB_DEV_SMT_OFFSET);
 
             ep0_reset_state();

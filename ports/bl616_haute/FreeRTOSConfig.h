@@ -73,8 +73,22 @@ extern "C" {
 #endif
 void vApplicationMallocFailedHook(void);
 void vAssertCalled(void);
+#if DS5_BL616_TASK_CPU
+void diag_task_switch_out(void *tcb);
+void diag_task_switch_in(void *tcb);
+#endif
 #ifdef __cplusplus
 }
+#endif
+
+/* Debug build only (CMakeLists.txt defines DS5_BL616_TASK_CPU for every unit,
+ * the SDK's FreeRTOS included, with DS5_BL616_DIAG_LOG): CPU time, cycles and
+ * instructions per task, counted at each context switch (diag_audio.cpp).
+ * The macros expand inside tasks.c, where pxCurrentTCB is the task leaving
+ * (SWITCHED_OUT) or the one just chosen (SWITCHED_IN). */
+#if DS5_BL616_TASK_CPU
+#define traceTASK_SWITCHED_OUT() diag_task_switch_out((void *)pxCurrentTCB)
+#define traceTASK_SWITCHED_IN()  diag_task_switch_in((void *)pxCurrentTCB)
 #endif
 
 #define configASSERT(x)                        \

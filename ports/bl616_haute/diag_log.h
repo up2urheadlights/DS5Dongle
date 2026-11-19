@@ -28,6 +28,9 @@ void diag_log_start_heartbeat(unsigned long priority);
 /* One line into the log ring only (not the UART), written in one piece.
  * Safe from tasks, interrupts and the trap handler. Add the line end. */
 void diag_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* Variant Q: the same for lines up to 1023 bytes, from ONE static buffer:
+ * callable from the monitor task only. */
+void diag_logf_mon(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Logs a fatal condition (assert, stack overflow), records it as the reset
  * reason, masks interrupts and waits for the watchdog; if the watchdog has not
@@ -152,6 +155,16 @@ void bl616_dcd_diag_dump(const char *why);
 /* entry_bl616.cpp, variant P: one line of audio pipeline state (queue levels,
  * TinyUSB's speaker FIFO, the worker's state and stack). */
 void bl616_diag_audio_state(char *buf, uint32_t cap);
+/* diag_audio.cpp, variant Q: the per-stage audio counters and CPU per task,
+ * printed by the monitor task once a second while a stream is open. */
+void bl616_diag_audio_lines(uint32_t now_ms);
+/* diag_audio.cpp: how many times audio_loop() ran in one main-loop pass
+ * (src/port/bl616/audio_pump_bl616.cpp). */
+void diag_audio_note_pump(uint32_t calls);
+/* diag_audio.cpp: FreeRTOS's traceTASK_SWITCHED_OUT/IN (FreeRTOSConfig.h,
+ * DS5_BL616_TASK_CPU), with the outgoing / incoming task's TCB. */
+void diag_task_switch_out(void *tcb);
+void diag_task_switch_in(void *tcb);
 
 /* The watchdog's counter (diag_log.c), read by the loop-top wrapper before it
  * feeds the watchdog (diag_probes.c). */

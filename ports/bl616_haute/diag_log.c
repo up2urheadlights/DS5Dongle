@@ -60,6 +60,12 @@
  * dumped ([usbdump] lines); at the next boot the previous boot's last 16 KB
  * are copied out of the ring, because the log can only be read again once a
  * pad has reconnected, and the new boot keeps writing meanwhile.
+ *
+ * Variant Q: while a speaker or mic stream is open the monitor prints, every
+ * second, the [aud] lines and the per-stage and per-task CPU lines of
+ * diag_audio.cpp ([aud-usb], [aud-wrk], [aud-q], [aud-bt], [cpu]). Those long
+ * lines go through diag_logf_mon (a 1 KB buffer, monitor task only); a line
+ * cut at a buffer's end now says so instead of ending silently.
  */
 #include "diag_log.h"
 
@@ -392,21 +398,42 @@ static void put_line(const char *buf, int n, size_t cap)
         return;
     }
     uint32_t len = (uint32_t)n;
-    if (len >= cap) {
-        len = (uint32_t)cap - 1U; /* truncated: still end the line */
+    const bool cut = len >= cap;
+    if (cut) {
+        len = (uint32_t)cap - 1U; /* truncated: say so, and still end the line */
     }
     uintptr_t flags = bflb_irq_save();
     ensure_init_locked();
     put_raw_locked((const uint8_t *)buf, len);
-    if (len == (uint32_t)cap - 1U && (uint32_t)n >= cap) {
-        put_raw_locked((const uint8_t *)"\r\n", 2U);
+    if (cut) {
+        /* Variant Q: a cut line used to end silently, which read as a line
+         * that simply said less (P's [aud] lines lost the worker state). */
+        char tail[48];
+        int m = snprintf(tail, sizeof(tail), " [LINE CUT: %d of %d bytes kept]\r\n", (int)len, n);
+        if (m > 0) {
+            put_raw_locked((const uint8_t *)tail, (uint32_t)m < sizeof(tail) ? (uint32_t)m : sizeof(tail) - 1U);
+        }
     }
     bflb_irq_restore(flags);
 }
 
+/* 320 bytes on the caller's stack: diag_logf runs in interrupt handlers and
+ * on small task stacks too. Lines longer than that are cut (and marked). */
 void diag_logf(const char *fmt, ...)
 {
     char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    put_line(buf, n, sizeof(buf));
+}
+
+/* Variant Q: the monitor task's long lines ([aud*], [cpu]). One static buffer,
+ * so ONLY the monitor task may call this (it is the only caller). */
+void diag_logf_mon(const char *fmt, ...)
+{
+    static char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -948,7 +975,7 @@ static void print_wdt_lines(uint32_t now)
 
 /* ------------------------------------------------------------- monitor */
 
-#define DIAG_TASK_STACK_WORDS 1536U /* variant P: the reset path dumps the USB state from this task */
+#define DIAG_TASK_STACK_WORDS 2048U /* P: the reset path dumps the USB state; Q: the audio stage lines (diag_audio.cpp) */
 #define DIAG_TICK_MS          250U
 #define DIAG_COUNTER_MS       5000U
 #define DIAG_HEALTH_MS        30000U
@@ -1128,9 +1155,9 @@ static void __attribute__((noreturn)) variant_p_reset(uint32_t reason, const cha
     diag_logf("[diag] t=%lu VARIANT P RESET (reason %lu, %s): %s\r\n", (unsigned long)now_ms(),
               (unsigned long)reason, reset_reason_name(reason), why != NULL ? why : "");
     bl616_dcd_diag_dump(why);
-    char aud[256];
+    char aud[320];
     bl616_diag_audio_state(aud, sizeof(aud));
-    diag_logf("[aud] t=%lu at the reset: %s\r\n", (unsigned long)now_ms(), aud);
+    diag_logf_mon("[aud] t=%lu at the reset: %s\r\n", (unsigned long)now_ms(), aud);
     char wdt[96];
     wdt_state(wdt, sizeof(wdt));
     diag_logf("[diag] t=%lu main loop at %s, %lu passes; %s; software reset now\r\n", (unsigned long)now_ms(),
@@ -1142,8 +1169,9 @@ static void __attribute__((noreturn)) variant_p_reset(uint32_t reason, const cha
     }
 }
 
-/* Variant P: the audio pipeline, every second for 5 s after an alt-setting
- * change on the speaker or mic interface, then every 5 s while either is open. */
+/* The audio pipeline: from variant Q every second while the speaker or mic
+ * interface is open and for 5 s after an alt-setting change (P: every 5 s after
+ * the first 5), followed by the stage lines of diag_audio.cpp. */
 static struct {
     uint32_t ep1_done, ep1_armed, ep2_done, ep2_armed, short_n, zero_n;
 } g_aud_last;
@@ -1160,7 +1188,7 @@ static void print_audio_line(uint32_t now)
     if ((int32_t)(now - g_aud_next_ms) < 0) {
         return;
     }
-    g_aud_next_ms = now + (recent ? 1000U : 5000U);
+    g_aud_next_ms = now + 1000U; /* variant Q: every second while a stream is open (P: 5 s after the first 5) */
     const uint32_t d1 = diag_cnt.usb_done_out[1], a1 = diag_cnt.usb_armed_out[1];
     const uint32_t d2 = diag_cnt.usb_done_in[2], a2 = diag_cnt.usb_armed_in[2];
     const uint32_t sh = diag_cnt.usb_iso_out_short, zr = diag_cnt.usb_iso_out_zero;
@@ -1172,15 +1200,19 @@ static void print_audio_line(uint32_t now)
     } else {
         snprintf(lens, sizeof(lens), "len %lu..%lu", (unsigned long)lmin, (unsigned long)lmax);
     }
-    char aud[256];
+    char aud[320];
     bl616_diag_audio_state(aud, sizeof(aud));
-    diag_logf("[aud] t=%lu itf1(speaker) alt %u, itf2(mic) alt %u, last change %lu ms ago | ep1 out done/armed +%lu/+%lu"
-              " short=+%lu zero-length=+%lu %s | ep2 in done/armed +%lu/+%lu | %s\r\n",
-              (unsigned long)now, (unsigned)diag_cnt.stream_alt[1], (unsigned)diag_cnt.stream_alt[2],
-              (unsigned long)(alt_ms != 0U ? now - alt_ms : 0U), (unsigned long)(d1 - g_aud_last.ep1_done),
-              (unsigned long)(a1 - g_aud_last.ep1_armed), (unsigned long)(sh - g_aud_last.short_n),
-              (unsigned long)(zr - g_aud_last.zero_n), lens, (unsigned long)(d2 - g_aud_last.ep2_done),
-              (unsigned long)(a2 - g_aud_last.ep2_armed), aud);
+    /* Variant Q: two lines. P printed them as one, which passed diag_logf's
+     * 320-byte buffer and lost the worker state and both stack figures. */
+    diag_logf_mon("[aud] t=%lu itf1(speaker) alt %u, itf2(mic) alt %u, last change %lu ms ago | ep1 out done/armed +%lu/+%lu"
+                  " short=+%lu zero-length=+%lu %s | ep2 in done/armed +%lu/+%lu\r\n",
+                  (unsigned long)now, (unsigned)diag_cnt.stream_alt[1], (unsigned)diag_cnt.stream_alt[2],
+                  (unsigned long)(alt_ms != 0U ? now - alt_ms : 0U), (unsigned long)(d1 - g_aud_last.ep1_done),
+                  (unsigned long)(a1 - g_aud_last.ep1_armed), (unsigned long)(sh - g_aud_last.short_n),
+                  (unsigned long)(zr - g_aud_last.zero_n), lens, (unsigned long)(d2 - g_aud_last.ep2_done),
+                  (unsigned long)(a2 - g_aud_last.ep2_armed));
+    diag_logf_mon("[aud] t=%lu state: %s\r\n", (unsigned long)now, aud);
+    bl616_diag_audio_lines(now);
     g_aud_last.ep1_done = d1;
     g_aud_last.ep1_armed = a1;
     g_aud_last.ep2_done = d2;

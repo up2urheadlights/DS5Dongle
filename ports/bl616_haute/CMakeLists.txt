@@ -65,6 +65,7 @@ set(FW_SOURCES
     "${SRC_DIR}/port/bl616/bt_transport_bl616.cpp"
     "${SRC_DIR}/port/bl616/usb_hid_bl616.cpp"
     "${SRC_DIR}/port/bl616/dcd_bl616.c"
+    "${SRC_DIR}/port/bl616/audio_pump_bl616.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/entry_bl616.cpp"
 )
 # ram_mem.c is not built: it moves the Pico's newlib mem ops out of flash; on
@@ -219,6 +220,9 @@ sdk_add_link_options(-Wl,--wrap=tud_descriptor_configuration_cb
                      -Wl,--wrap=tud_hid_n_report
                      -Wl,--wrap=tud_hid_n_keyboard_report
                      -Wl,--wrap=tud_hid_get_report_cb)
+# The speaker FIFO drained every main-loop pass, not one packet per pass
+# (src/port/bl616/audio_pump_bl616.cpp): main.cpp's call to audio_loop().
+sdk_add_link_options(-Wl,--wrap=_Z10audio_loopv)
 
 target_compile_options(app PRIVATE
     -Wno-undef
@@ -251,7 +255,6 @@ if(DS5_BL616_DIAG_LOG)
                          -Wl,--wrap=tud_task_ext
                          -Wl,--wrap=_Z9wake_taskv
                          -Wl,--wrap=_Z20button_shortcut_taskv
-                         -Wl,--wrap=_Z10audio_loopv
                          -Wl,--wrap=_Z16battery_led_tickv
                          -Wl,--wrap=_Z12button_checkv
                          -Wl,--wrap=_Z16bt_inquiring_ledv)
@@ -259,6 +262,22 @@ if(DS5_BL616_DIAG_LOG)
     # with its return address (diag_probes.c).
     sdk_add_link_options(-Wl,--wrap=tud_disconnect
                          -Wl,--wrap=tud_connect)
+    # Variant Q: the speaker pipeline per stage and CPU per task
+    # (diag_audio.cpp). The calls audio.cpp makes out of its own unit, and
+    # TinyUSB's FIFO write that audio_device.c makes into tusb_fifo.c.
+    target_sources(app PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/diag_audio.cpp")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/diag_audio.cpp" PROPERTIES
+        COMPILE_OPTIONS "-std=gnu++20;-fsigned-char")
+    sdk_add_link_options(-Wl,--wrap=opus_encode_float
+                         -Wl,--wrap=opus_decode
+                         -Wl,--wrap=_Z24speaker_resample_processR16SpeakerResamplerPf
+                         -Wl,--wrap=tud_audio_n_read
+                         -Wl,--wrap=tu_fifo_write_n_access_mode
+                         -Wl,--wrap=_Z8bt_writePKht)
+    # FreeRTOS's context-switch trace hooks (FreeRTOSConfig.h): defined for
+    # every unit that links the SDK's interface library, so the SDK's own
+    # tasks.c sees it too.
+    sdk_add_compile_definitions(DS5_BL616_TASK_CPU=1)
 endif()
 
 sdk_set_main_file(main_bl616.c)

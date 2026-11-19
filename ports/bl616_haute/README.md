@@ -16,7 +16,7 @@ Stage 2 of the port:
 | Bond store | BTstack two-bank TLV in its own flash region (`board_haute.h`) |
 | USB to the PC | TinyUSB with this port's controller driver (`src/port/bl616/dcd_bl616.c`, adapted from the Bouffalo SDK's Apache-2.0 driver) |
 | Wake keyboard | Collections inside the DualSense HID interface (`src/port/bl616/usb_hid_bl616.cpp`), see below |
-| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`) |
+| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker counts and CPU per task every second (`diag_audio.cpp`) |
 | Audio | Speaker and microphone, as on the other targets |
 
 CI builds the production image. The debug build presents the same device plus
@@ -27,6 +27,13 @@ the log report.
   second core elsewhere is a FreeRTOS task at the main loop's priority, and the
   two busy loops share the core by time-slicing (`port::delay_us()` and the
   transport poll yield).
+- **The speaker FIFO is drained every pass.** The shared `audio_loop()` takes
+  one 1 ms USB packet per call, which assumes a main loop of 1000+ passes a
+  second. Here, while the worker encodes, the main loop gets about one pass per
+  1 ms tick (760/s measured during a stream), and TinyUSB's overwritable
+  speaker FIFO sat full, overwriting unread audio. A link-time wrapper
+  (`src/port/bl616/audio_pump_bl616.cpp`) calls `audio_loop()` again while a
+  whole packet is waiting, up to the FIFO's eight.
 - **The controller is not H4.** Bouffalo's controller library hands events back
   pre-split (command complete, command status, events, LE meta, ACL) without H4
   headers; the transport rebuilds them for BTstack, as Bouffalo's own host does.

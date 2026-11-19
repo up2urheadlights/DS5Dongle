@@ -58,7 +58,8 @@ DIAG_WRAP_VOID(_Z7bt_taskv, DIAG_WHERE_BT_TASK)
 DIAG_WRAP_VOID(_Z18usb_reconnect_taskv, DIAG_WHERE_USB_RECONNECT)
 DIAG_WRAP_VOID(_Z9wake_taskv, DIAG_WHERE_WAKE_TASK)
 DIAG_WRAP_VOID(_Z20button_shortcut_taskv, DIAG_WHERE_SHORTCUT_TASK)
-DIAG_WRAP_VOID(_Z10audio_loopv, DIAG_WHERE_AUDIO_LOOP)
+/* audio_loop() is wrapped in every build by src/port/bl616/audio_pump_bl616.cpp
+ * (variant Q), which sets the same markers in the debug build. */
 DIAG_WRAP_VOID(_Z16battery_led_tickv, DIAG_WHERE_BATT_LED)
 DIAG_WRAP_VOID(_Z12button_checkv, DIAG_WHERE_BUTTON_CHECK)
 DIAG_WRAP_VOID(_Z16bt_inquiring_ledv, DIAG_WHERE_INQUIRY_LED)

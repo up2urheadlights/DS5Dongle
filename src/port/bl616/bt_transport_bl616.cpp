@@ -684,8 +684,12 @@ void bt_transport_poll() {
     }
     diag_set_where(DIAG_WHERE_BT_YIELD);
 #endif
-    // The main loop never blocks; give equal-priority tasks (the audio worker)
-    // the core once per pass. Higher-priority tasks preempt regardless.
+    // Variant T: one main-loop pass done. The audio worker, one priority up,
+    // waits for these between its items (worker_sched_bl616.h) and runs from
+    // inside this call when it was waiting.
+    bl616_main_pass();
+    // The main loop never blocks; give equal-priority tasks the core once per
+    // pass (none since variant S). Higher-priority tasks preempt regardless.
     taskYIELD();
 }
 

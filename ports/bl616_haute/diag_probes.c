@@ -71,12 +71,43 @@ DIAG_WRAP_VOID(_Z16bt_inquiring_ledv, DIAG_WHERE_INQUIRY_LED)
  * address can be looked up in the build's .map or with addr2line. */
 #include "bflb_mtimer.h"
 
+/* Variant T: after a reset, keep the device on the bus.
+ *
+ * The shared firmware hides the USB device until a pad connects (main.cpp at
+ * boot, bt.cpp on every Bluetooth disconnection), and the log is read over
+ * USB. So after any reset -- watchdog, stall, fault, or variant P's deliberate
+ * ones -- the previous boot's log, the part that says why, could not be read
+ * until the pad was paired again; S's capture waited 90 s for an adapter that
+ * was, by design, hidden, and recorded that as "no reset". When this boot
+ * follows a reset that kept the log (diag_prev_boot_kept), those hiding calls
+ * are logged and NOT applied for the rest of the boot. usb_reconnect() is
+ * exempt: its disconnect is followed by a connect 150 ms later and is how the
+ * device re-enumerates for the pad that connected (DS or DS Edge), and
+ * suppressing it would leave usb_reconfiguring set and the pad's input
+ * unsent. A power-on boot behaves exactly as the production build. */
+static volatile bool g_in_usb_reconnect;
+
+void __real__Z13usb_reconnectb(bool keyboard_only);
+void __wrap__Z13usb_reconnectb(bool keyboard_only);
+void __wrap__Z13usb_reconnectb(bool keyboard_only)
+{
+    g_in_usb_reconnect = true;
+    __real__Z13usb_reconnectb(keyboard_only);
+    g_in_usb_reconnect = false;
+}
+
 bool __real_tud_disconnect(void);
 bool __wrap_tud_disconnect(void);
 bool __wrap_tud_disconnect(void)
 {
     const uint32_t ra = (uint32_t)(uintptr_t)__builtin_return_address(0);
     diag_cnt.usb_disc_caller = ra;
+    if (diag_prev_boot_kept() && !g_in_usb_reconnect) {
+        diag_logf("[usb] t=%lu tud_disconnect() called from 0x%08lx NOT APPLIED: this boot follows a reset, so the debug"
+                  " build keeps USB on the bus for the previous boot's log to be read (variant T)\r\n",
+                  (unsigned long)bflb_mtimer_get_time_ms(), (unsigned long)ra);
+        return true;
+    }
     diag_logf("[usb] t=%lu tud_disconnect() called from 0x%08lx: D+ pull-up off, the host sees the device removed\r\n",
               (unsigned long)bflb_mtimer_get_time_ms(), (unsigned long)ra);
     return __real_tud_disconnect();

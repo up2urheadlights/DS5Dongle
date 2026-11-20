@@ -34,6 +34,7 @@
 #include "port/port.h"
 #include "speaker_resample.h"
 #include "tusb.h"
+#include "worker_sched_bl616.h"
 
 extern "C" {
 #include "bflb_irq.h"
@@ -500,6 +501,53 @@ void print_variant_s_line(uint32_t now_ms) {
                   ff != nullptr ? (unsigned) tu_fifo_depth(ff) : 0u, (unsigned long) kfree_size(0));
 }
 } // namespace
+
+// Variant T: what the worker/main-loop handoff did (src/port/bl616/
+// port_bl616.cpp, worker_sched_bl616.h), as counted there, since the last line.
+extern "C" void bl616_diag_sched_line(uint32_t now_ms, int streaming) {
+    static bl616_sched_stats last{};
+    static uint32_t last_us = 0;
+    bl616_sched_stats *g = bl616_sched_stats_get();
+    bl616_sched_stats s;
+    locked([&] {
+        s.main_passes = g->main_passes;
+        s.items = g->items;
+        s.idle_waits = g->idle_waits;
+        s.idle_woken_by_work = g->idle_woken_by_work;
+        s.idle_timeouts = g->idle_timeouts;
+        s.handoff_waits = g->handoff_waits;
+        s.handoff_timeouts = g->handoff_timeouts;
+        s.worker_state = g->worker_state;
+        s.main_gap_max_us = g->main_gap_max_us;
+        s.worker_run_max_us = g->worker_run_max_us;
+        g->main_gap_max_us = 0;
+        g->worker_run_max_us = 0;
+    });
+    const uint32_t now_us = now_us32();
+    const unsigned el_ms = last_us != 0 ? (now_us - last_us + 500u) / 1000u : 0u;
+    last_us = now_us;
+    static const char *const states[] = {"not started", "blocked (no work)", "blocked (waiting for a main pass)",
+                                         "running"};
+    diag_logf_mon("[sched] t=%lu in %u ms%s: main loop passes +%lu, longest gap between passes %lu us | worker:"
+                  " items +%lu, blocked with no work +%lu (woken by queued work +%lu, by the 10 ms timeout +%lu),"
+                  " blocked for a main pass between items +%lu (went on after 20 ms +%lu), longest run without"
+                  " blocking %lu us, now %s\r\n",
+                  (unsigned long) now_ms, el_ms, streaming ? " (stream open)" : "",
+                  (unsigned long) (s.main_passes - last.main_passes), (unsigned long) s.main_gap_max_us,
+                  (unsigned long) (s.items - last.items), (unsigned long) (s.idle_waits - last.idle_waits),
+                  (unsigned long) (s.idle_woken_by_work - last.idle_woken_by_work),
+                  (unsigned long) (s.idle_timeouts - last.idle_timeouts),
+                  (unsigned long) (s.handoff_waits - last.handoff_waits),
+                  (unsigned long) (s.handoff_timeouts - last.handoff_timeouts), (unsigned long) s.worker_run_max_us,
+                  s.worker_state < 4 ? states[s.worker_state] : "?");
+    last.main_passes = s.main_passes;
+    last.items = s.items;
+    last.idle_waits = s.idle_waits;
+    last.idle_woken_by_work = s.idle_woken_by_work;
+    last.idle_timeouts = s.idle_timeouts;
+    last.handoff_waits = s.handoff_waits;
+    last.handoff_timeouts = s.handoff_timeouts;
+}
 
 // Called by the monitor task once a second while a stream is open (diag_log.c).
 extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {

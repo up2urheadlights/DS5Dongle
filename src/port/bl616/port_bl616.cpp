@@ -24,10 +24,20 @@ extern "C" {
 #include "FreeRTOS.h"
 #include "task.h"
 #include "timers.h"
+#include "semphr.h"
 #if DS5_BL616_DIAG_LOG
 #include "diag_log.h"
 #endif
 }
+
+#include "worker_sched_bl616.h"
+
+// The handoff semaphores (launch_worker creates them, the functions at the end
+// of this file use them).
+namespace {
+SemaphoreHandle_t g_work_sem = nullptr; // given when work is queued for the worker
+SemaphoreHandle_t g_pass_sem = nullptr; // given at a main-loop pass the worker waits for
+} // namespace
 
 namespace port {
 
@@ -377,6 +387,8 @@ size_t usb_get_serial(uint16_t *desc_str, size_t max_chars) {
 namespace {
 StaticTask_t g_worker_tcb;
 void (*g_worker_entry)() = nullptr;
+// Variant T handoff (below the namespace, worker_sched_bl616.h).
+StaticSemaphore_t g_work_sem_buf, g_pass_sem_buf;
 
 void worker_thunk(void *) {
     if (g_worker_entry) g_worker_entry();
@@ -404,6 +416,13 @@ void launch_worker(void (*entry)(), uint32_t *stack, size_t stack_bytes) {
     // the main loop would never run. TinyUSB fills the speaker FIFO from the
     // USB interrupt, so packets keep arriving while the main loop waits; the
     // FIFO is sized for that wait (bl616_tusb_mem.h).
+    //
+    // Variant T: above the main loop, the worker must also give the core back
+    // while it HAS work, or a run of queued items holds the main loop (USB,
+    // Bluetooth, the watchdog feed) off for their sum. It takes one item, then
+    // waits for a main-loop pass before the next (worker_sched_bl616.h).
+    g_work_sem = xSemaphoreCreateBinaryStatic(&g_work_sem_buf);
+    g_pass_sem = xSemaphoreCreateBinaryStatic(&g_pass_sem_buf);
     g_ds5_worker_task = xTaskCreateStatic(worker_thunk, "audio_worker",
                                           stack_bytes / sizeof(StackType_t), nullptr,
                                           g_ds5_main_task_priority + 1,
@@ -411,3 +430,122 @@ void launch_worker(void (*entry)(), uint32_t *stack, size_t stack_bytes) {
 }
 
 } // namespace port
+
+// --------------------------------------------------- worker / main-loop handoff
+//
+// See worker_sched_bl616.h. One core and strict priorities: while the worker
+// runs, the main loop cannot, and the two only meet in these functions, so the
+// plain variables below need no lock (interrupts do not touch them; the
+// Bluetooth controller and the monitor, which can preempt the worker, do not
+// either).
+
+namespace {
+constexpr uint32_t kIdleTimeoutMs = 10;    // safety net: a missed give costs at most this
+constexpr uint32_t kHandoffTimeoutMs = 20; // a main loop slower than this does not stop the audio
+
+uint32_t g_item_pass_seq = 0; // worker only: g_main_pass_seq when it took its last item
+bool g_item_taken = false;    // worker only
+volatile bool g_worker_waits_for_pass = false;
+volatile uint32_t g_main_pass_seq = 0;
+
+bl616_sched_stats g_sched{};
+#if DS5_BL616_DIAG_LOG
+uint32_t g_last_pass_us = 0; // main task only
+uint32_t g_run_start_us = 0; // worker only: when it last stopped blocking
+
+inline uint32_t sched_now_us() { return static_cast<uint32_t>(bflb_mtimer_get_time_us()); }
+
+inline void sched_block_begin(uint32_t state) {
+    const uint32_t now = sched_now_us();
+    if (g_run_start_us != 0) {
+        const uint32_t ran = now - g_run_start_us;
+        if (ran > g_sched.worker_run_max_us) g_sched.worker_run_max_us = ran;
+    }
+    g_sched.worker_state = state;
+    diag_note_worker(state);
+}
+
+inline void sched_block_end() {
+    g_run_start_us = sched_now_us();
+    if (g_run_start_us == 0) g_run_start_us = 1;
+    g_sched.worker_state = 3;
+    diag_note_worker(3);
+}
+#else
+inline void sched_block_begin(uint32_t) {}
+inline void sched_block_end() {}
+#endif
+} // namespace
+
+extern "C" bool bl616_on_worker(void) {
+    return port::g_ds5_worker_task != nullptr && !xPortIsInsideInterrupt() &&
+           xTaskGetSchedulerState() == taskSCHEDULER_RUNNING &&
+           xTaskGetCurrentTaskHandle() == port::g_ds5_worker_task;
+}
+
+extern "C" void bl616_worker_before_item(void) {
+    if (g_item_taken && g_main_pass_seq - g_item_pass_seq < 2) {
+        // Two pass starts after the last item: the main loop may have been
+        // preempted just before the end of a pass, so one start alone could
+        // mean it ran almost nothing.
+        ++g_sched.handoff_waits;
+        sched_block_begin(2);
+        const TickType_t t0 = xTaskGetTickCount();
+        const TickType_t limit = pdMS_TO_TICKS(kHandoffTimeoutMs);
+        g_worker_waits_for_pass = true;
+        while (g_main_pass_seq - g_item_pass_seq < 2) {
+            const TickType_t waited = xTaskGetTickCount() - t0;
+            if (waited >= limit) {
+                ++g_sched.handoff_timeouts;
+                break;
+            }
+            xSemaphoreTake(g_pass_sem, limit - waited);
+        }
+        g_worker_waits_for_pass = false;
+        sched_block_end();
+    }
+    g_item_taken = true;
+    g_item_pass_seq = g_main_pass_seq;
+    ++g_sched.items;
+}
+
+extern "C" void bl616_worker_idle_wait(void) {
+    ++g_sched.idle_waits;
+    sched_block_begin(1);
+    if (xSemaphoreTake(g_work_sem, pdMS_TO_TICKS(kIdleTimeoutMs)) == pdTRUE) {
+        ++g_sched.idle_woken_by_work;
+    } else {
+        ++g_sched.idle_timeouts;
+    }
+    sched_block_end();
+}
+
+extern "C" void bl616_worker_work_added(void) {
+    if (g_work_sem == nullptr) return;
+    if (xPortIsInsideInterrupt()) {
+        BaseType_t woken = pdFALSE;
+        xSemaphoreGiveFromISR(g_work_sem, &woken);
+        portYIELD_FROM_ISR(woken);
+    } else {
+        // The worker is above this task: it runs from inside this call.
+        xSemaphoreGive(g_work_sem);
+    }
+}
+
+extern "C" void bl616_main_pass(void) {
+    ++g_main_pass_seq;
+    ++g_sched.main_passes;
+#if DS5_BL616_DIAG_LOG
+    const uint32_t now = sched_now_us();
+    if (g_last_pass_us != 0) {
+        const uint32_t gap = now - g_last_pass_us;
+        if (gap > g_sched.main_gap_max_us) g_sched.main_gap_max_us = gap;
+    }
+    g_last_pass_us = now != 0 ? now : 1;
+#endif
+    if (g_worker_waits_for_pass && g_pass_sem != nullptr) xSemaphoreGive(g_pass_sem);
+}
+
+extern "C" bl616_sched_stats *bl616_sched_stats_get(void) {
+    return &g_sched;
+}

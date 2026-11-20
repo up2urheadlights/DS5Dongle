@@ -92,7 +92,7 @@ struct diag_counters diag_cnt;
 
 #define DIAG_RING_SIZE  65536U /* power of two */
 #define DIAG_RING_MASK  (DIAG_RING_SIZE - 1U)
-#define DIAG_MAGIC      0x44474C34U /* "DGL4": the crumb layout changed in variant P */
+#define DIAG_MAGIC      0x44474C35U /* "DGL5": the crumb layout changed in variant T */
 #define BOOT2_RAM_TOUCHED 0x62FE8800U /* see the file comment */
 
 struct diag_crumbs {
@@ -114,6 +114,9 @@ struct diag_crumbs {
     uint32_t bt_disc_ms;
     uint32_t stream_alt;    /* last SET_INTERFACE on itf 1/2: itf << 8 | alt | 0x10000 (0 = none) */
     uint32_t stream_alt_ms;
+    /* Variant T */
+    uint32_t worker_state;  /* diag_note_worker(): 1 idle wait, 2 handoff wait, 3 running an item */
+    uint32_t worker_ms;     /* when it entered that state */
 };
 #define DIAG_CRUMB_WORDS (sizeof(struct diag_crumbs) / sizeof(uint32_t))
 
@@ -154,6 +157,7 @@ static uint32_t g_prev_copy_pos;
 static uint32_t g_boot_head;     /* ring position where this boot's first line starts */
 static uint32_t g_prev_a_end;    /* end of phase 0: g_boot_head - g_prev_copy_len */
 static uint32_t g_read_phase;    /* 0, 1, 2 as above */
+static bool g_prev_kept;         /* variant T: this boot follows a reset that kept the log */
 
 static inline uint32_t now_ms(void)
 {
@@ -274,9 +278,12 @@ static void diag_init_locked(void)
             snprintf(st_txt, sizeof(st_txt), "none");
         }
         n2 = snprintf(line2, sizeof(line2),
-                      "=== previous boot #%lu, variant P crumbs: last Bluetooth disconnection %s; last audio SET_INTERFACE %s;"
+                      "=== previous boot #%lu, variant P/T crumbs: last Bluetooth disconnection %s; last audio SET_INTERFACE %s;"
+                      " audio worker last %s since %lu ms;"
                       " its last %lu log bytes were also copied aside at this boot and are served before this line ===\r\n",
-                      (unsigned long)(boot - 1U), bt_txt, st_txt, (unsigned long)g_prev_copy_len);
+                      (unsigned long)(boot - 1U), bt_txt, st_txt, diag_worker_state_name(c.worker_state),
+                      (unsigned long)c.worker_ms, (unsigned long)g_prev_copy_len);
+        g_prev_kept = true;
     } else {
         boot = 1;
         g_read_phase = 2U; /* nothing kept: read this boot from its start */
@@ -620,6 +627,31 @@ void diag_note_stream_alt(uint8_t itf, uint8_t alt)
         p->crumbs.stream_alt = 0x10000U | ((uint32_t)itf << 8) | alt;
         p->crumbs.stream_alt_ms = now;
     }
+}
+
+const char *diag_worker_state_name(uint32_t state)
+{
+    switch (state) {
+        case 0:  return "not started (or no state recorded)";
+        case 1:  return "BLOCKED waiting for work";
+        case 2:  return "BLOCKED waiting for a main-loop pass";
+        case 3:  return "RUNNING an item (Opus encode or mic decode)";
+        default: return "unknown";
+    }
+}
+
+void diag_note_worker(uint32_t state)
+{
+    volatile struct diag_persist *p = g_p;
+    if (p != NULL) {
+        p->crumbs.worker_state = state;
+        p->crumbs.worker_ms = now_ms();
+    }
+}
+
+int diag_prev_boot_kept(void)
+{
+    return g_prev_kept ? 1 : 0;
 }
 
 /* ------------------------------------------------------- fatal stops */
@@ -1260,9 +1292,11 @@ static void diag_task(void *arg)
             if (age >= DIAG_STALL_MS && (!stall_reported || age >= next_stall_report)) {
                 const uint32_t where = g_p->crumbs.main_where;
                 diag_logf("[diag] t=%lu watchdog: main loop stalled %lu ms at %s (0x%02lx); ds5_main %s,"
-                          " audio_worker %s; last bt rx type %lu code 0x%02lx; usb isr %s\r\n",
+                          " audio_worker %s (%s for %lu ms); last bt rx type %lu code 0x%02lx; usb isr %s\r\n",
                           (unsigned long)now, (unsigned long)age, diag_where_name(where), (unsigned long)where,
                           named_task_state("ds5_main", &main_task), named_task_state("audio_worker", &worker_task),
+                          diag_worker_state_name(g_p->crumbs.worker_state),
+                          (unsigned long)(now - g_p->crumbs.worker_ms),
                           (unsigned long)(g_p->crumbs.bt_last_rx >> 8), (unsigned long)(g_p->crumbs.bt_last_rx & 0xFFU),
                           g_p->crumbs.usb_isr_inside ? "running" : "idle");
                 stall_reported = true;
@@ -1283,6 +1317,19 @@ static void diag_task(void *arg)
             }
         }
         print_audio_line(now);
+        {
+            /* Variant T: [sched], every second while a stream is open or was
+             * changed in the last 5 s, else every 5 s. */
+            static uint32_t next_sched = 0;
+            const uint32_t alt_ms = diag_cnt.stream_alt_ms;
+            const int streaming = diag_cnt.stream_alt[1] != 0U || diag_cnt.stream_alt[2] != 0U ||
+                                  (alt_ms != 0U && (uint32_t)(now - alt_ms) < 5000U);
+            if (next_sched == 0U || (int32_t)(now - next_sched) >= 0 ||
+                (streaming && (int32_t)(next_sched - now) > 1000)) {
+                bl616_diag_sched_line(now, streaming);
+                next_sched = now + (streaming ? 1000U : DIAG_COUNTER_MS);
+            }
+        }
 
         if ((int32_t)(now - next_counters) >= 0) {
             next_counters += DIAG_COUNTER_MS;

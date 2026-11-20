@@ -287,6 +287,9 @@ if(DS5_BL616_DIAG_LOG)
     # with its return address (diag_probes.c).
     sdk_add_link_options(-Wl,--wrap=tud_disconnect
                          -Wl,--wrap=tud_connect)
+    # Variant T: after a reset those disconnects are not applied, except the
+    # one inside usb_reconnect() (diag_probes.c), which this marks.
+    sdk_add_link_options(-Wl,--wrap=_Z13usb_reconnectb)
     # Variant Q: the speaker pipeline per stage and CPU per task
     # (diag_audio.cpp). The calls audio.cpp makes out of its own unit, and
     # TinyUSB's FIFO write that audio_device.c makes into tusb_fifo.c.

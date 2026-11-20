@@ -56,6 +56,20 @@ void diag_request_reset(uint32_t reason, uint32_t delay_ms, const char *why);
 /* Variant P: crumbs for the previous-boot line. */
 void diag_note_bt_disconnect(uint8_t reason);
 void diag_note_stream_alt(uint8_t itf, uint8_t alt);
+/* Variant T: the audio worker's state (1 idle wait, 2 waiting for a main-loop
+ * pass, 3 running an item; src/port/bl616/port_bl616.cpp), with the time, in
+ * the crumbs that survive a reset. */
+void diag_note_worker(uint32_t state);
+const char *diag_worker_state_name(uint32_t state);
+/* Variant T: nonzero when this boot found the previous boot's log in RAM, i.e.
+ * it follows a reset rather than a power-on. Then the debug build keeps the
+ * USB device on the bus (diag_probes.c), so that log can be read without a
+ * pad; the shared firmware otherwise hides USB until a pad connects. */
+int diag_prev_boot_kept(void);
+/* diag_audio.cpp, variant T: one [sched] line (worker blocks and wakes,
+ * main-loop passes), every second while an audio stream is open, else every
+ * 5 s. Monitor task only. */
+void bl616_diag_sched_line(uint32_t now_ms, int streaming);
 
 /* --------------------------------------------------- main-loop position */
 

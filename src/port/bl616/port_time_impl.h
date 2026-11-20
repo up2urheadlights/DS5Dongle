@@ -8,6 +8,8 @@ extern "C" {
 #include "task.h"
 }
 
+#include "worker_sched_bl616.h"
+
 namespace port {
 
 inline uint64_t now_us() { return bflb_mtimer_get_time_us(); }
@@ -36,13 +38,14 @@ extern "C" TaskHandle_t g_ds5_worker_task;
 // (variant S), and its only wait is the 10 us idle wait in core1_entry()
 // (src/audio.cpp) when neither queue has work. A spin there, or a yield, would
 // never hand the core down to the main loop, so on the worker the wait blocks
-// until the next 1 ms tick instead. A pcm block arrives every 10.67 ms and a
-// mic packet every 10 ms, so a tick of latency is free.
+// instead: since variant T until a producer queues work (Queue::try_add gives
+// the worker's semaphore), at most 10 ms (worker_sched_bl616.h). S blocked for
+// one tick and polled again, 1000 wakes a second.
 // Anywhere else, spin, then yield so an equal-priority task gets the core.
 inline void delay_us(uint32_t us) {
     if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
-        if (g_ds5_worker_task != nullptr && xTaskGetCurrentTaskHandle() == g_ds5_worker_task) {
-            vTaskDelay(1);
+        if (bl616_on_worker()) {
+            bl616_worker_idle_wait();
             return;
         }
         bflb_mtimer_delay_us(us);

@@ -34,7 +34,8 @@ void *__dso_handle = &__dso_handle;
 }
 
 // The main loop's priority. The audio worker runs one above it (variant S,
-// port_bl616.cpp launch_worker) and blocks when it has no work; the Bluetooth
+// port_bl616.cpp launch_worker), blocks when it has no work, and waits for a
+// main-loop pass between items (variant T, worker_sched_bl616.h); the Bluetooth
 // controller (configMAX_PRIORITIES - 1), the timer service and the debug
 // heartbeat task run above both and preempt.
 extern "C" const UBaseType_t g_ds5_main_task_priority = 4;

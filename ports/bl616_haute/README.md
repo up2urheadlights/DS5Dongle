@@ -25,11 +25,19 @@ the log report.
 
 - **One core.** The BL616 has a single E907. The audio worker that runs on a
   second core elsewhere is a FreeRTOS task one priority above the main loop:
-  an Opus encode runs through, and the worker blocks for a tick when it has no
-  work (`port::delay_us()`), which is when the main loop runs. Sharing one
-  priority and time-slicing at the 1 ms tick, as before variant S, left the
-  worker 42% of the core: 52 of the 93.75 encodes a second it needs, with
-  about 41 pcm blocks a second dropped unencoded (variant R's log).
+  an Opus encode runs through. With nothing to do the worker blocks until a
+  producer queues work (`port::delay_us()`, `Queue::try_add`); with work it
+  takes one item, then blocks until the main loop has run a whole pass before
+  the next, at most 20 ms (`src/port/bl616/worker_sched_bl616.h`), so queued
+  work cannot hold USB and Bluetooth off for its sum. Sharing one priority and
+  time-slicing at the 1 ms tick, as before variant S, left the worker 42% of
+  the core: 52 of the 93.75 encodes a second it needs, with about 41 pcm
+  blocks a second dropped unencoded (variant R's log).
+- **Debug build: USB stays up after a reset.** The shared firmware hides the
+  USB device until a pad connects, and the log is read over USB, so after a
+  watchdog, stall or fault reset the previous boot's log could not be read
+  without pairing again. A debug boot that follows such a reset does not apply
+  those disconnects (`diag_probes.c`); a power-on boot behaves as production.
 - **The CELT encoder runs from RAM.** Its per-frame code and constants
   (`DS5_OPUS_RAM_MEMBERS` in `CMakeLists.txt`) are renamed into the SDK's
   `.tcm_code.*` sections after the Opus library is built

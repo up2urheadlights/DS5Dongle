@@ -55,7 +55,7 @@ on:
         type: boolean
         default: false
       bl616_haute:
-        description: Also build the BL616 (Haute Adapter 4DS) merged flash image
+        description: Also build the BL616 (Haute Adapter 4DS) firmware and its flasher EXE
         required: false
         type: boolean
         default: false
@@ -460,8 +460,6 @@ jobs:
 
       - name: Build BL616 Haute firmware
         shell: pwsh
-        env:
-          ASSET_SUFFIX: ${{ steps.firmware-meta.outputs.asset_suffix }}
         run: |
           # A short drive letter keeps the SDK's object paths (it builds with
           # -save-temps) well under Windows' 260-character limit.
@@ -474,15 +472,28 @@ jobs:
             -TinyUsbPath W:\deps\tinyusb `
             -Version $version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force artifacts | Out-Null
-          Copy-Item ports/bl616_haute/build/ds5-bridge-haute-merged.bin `
-            "artifacts/ds5-bridge-haute-merged$env:ASSET_SUFFIX.bin"
 
-      - name: Upload BL616 Haute artifact
+      - name: Build the BL616 Haute flasher EXE
+        shell: pwsh
+        env:
+          ASSET_SUFFIX: ${{ steps.firmware-meta.outputs.asset_suffix }}
+        run: |
+          # Embeds the production image just built in a self-contained Windows
+          # wizard (backup, write, verify, restore), runs its unit tests and its
+          # --self-test against a simulated ROM, and fails if any of them does.
+          $version = if ($env:FW_VER) { $env:FW_VER } else { 'dev' }
+          ./ports/bl616_haute/flasher/build.ps1 `
+            -Image ports/bl616_haute/build/ds5-bridge-haute-merged.bin `
+            -Version $version `
+            -Commit (git rev-parse HEAD) `
+            -Output "artifacts/ds5-bridge-haute-flasher$env:ASSET_SUFFIX.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload BL616 Haute flasher artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ds5-bridge-haute-merged${{ steps.firmware-meta.outputs.asset_suffix }}
-          path: artifacts/ds5-bridge-haute-merged${{ steps.firmware-meta.outputs.asset_suffix }}.bin
+          name: ds5-bridge-haute-flasher${{ steps.firmware-meta.outputs.asset_suffix }}
+          path: artifacts/ds5-bridge-haute-flasher${{ steps.firmware-meta.outputs.asset_suffix }}.exe
           archive: false
           if-no-files-found: error
 

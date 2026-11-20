@@ -24,16 +24,28 @@ the log report.
 ## How it differs from the other targets
 
 - **One core.** The BL616 has a single E907. The audio worker that runs on a
-  second core elsewhere is a FreeRTOS task at the main loop's priority, and the
-  two busy loops share the core by time-slicing (`port::delay_us()` and the
-  transport poll yield).
+  second core elsewhere is a FreeRTOS task one priority above the main loop:
+  an Opus encode runs through, and the worker blocks for a tick when it has no
+  work (`port::delay_us()`), which is when the main loop runs. Sharing one
+  priority and time-slicing at the 1 ms tick, as before variant S, left the
+  worker 42% of the core: 52 of the 93.75 encodes a second it needs, with
+  about 41 pcm blocks a second dropped unencoded (variant R's log).
+- **The CELT encoder runs from RAM.** Its per-frame code and constants
+  (`DS5_OPUS_RAM_MEMBERS` in `CMakeLists.txt`) are renamed into the SDK's
+  `.tcm_code.*` sections after the Opus library is built
+  (`opus_to_ram.cmake`), so the linker places them in RAM with the
+  `PORT_FAST_FUNC` code. From XIP flash one encode took 2.3 M cycles for 0.55 M
+  instructions. The mode tables, SILK, the analysis and the decoder stay in
+  flash.
 - **The speaker FIFO is drained every pass.** The shared `audio_loop()` takes
   one 1 ms USB packet per call, which assumes a main loop of 1000+ passes a
   second. Here, while the worker encodes, the main loop gets about one pass per
   1 ms tick (760/s measured during a stream), and TinyUSB's overwritable
   speaker FIFO sat full, overwriting unread audio. A link-time wrapper
   (`src/port/bl616/audio_pump_bl616.cpp`) calls `audio_loop()` again while a
-  whole packet is waiting, up to the FIFO's eight.
+  whole packet is waiting, up to the FIFO's depth: 16 packets on this port
+  (`bl616_tusb_mem.h`), twice the shared default, because the main loop now
+  waits out whole encodes.
 - **The controller is not H4.** Bouffalo's controller library hands events back
   pre-split (command complete, command status, events, LE meta, ACL) without H4
   headers; the transport rebuilds them for BTstack, as Bouffalo's own host does.

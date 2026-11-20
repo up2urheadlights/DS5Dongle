@@ -384,18 +384,30 @@ void worker_thunk(void *) {
 }
 } // namespace
 
-// Main-loop priority, set by main_bl616.c when it creates the main task.
+// Main-loop priority, set by entry_bl616.cpp when it creates the main task.
 extern "C" const UBaseType_t g_ds5_main_task_priority;
+// The worker's handle, for port::delay_us() (port_time_impl.h).
+extern "C" TaskHandle_t g_ds5_worker_task = nullptr;
 
 void launch_worker(void (*entry)(), uint32_t *stack, size_t stack_bytes) {
     g_worker_entry = entry;
-    // One core: the "second core" is a task at the main loop's own priority,
-    // so FreeRTOS time-slices the two busy loops and port::delay_us() yields
-    // between them. The caller's static stack is used as on the other targets.
-    xTaskCreateStatic(worker_thunk, "audio_worker",
-                      stack_bytes / sizeof(StackType_t), nullptr,
-                      g_ds5_main_task_priority,
-                      reinterpret_cast<StackType_t *>(stack), &g_worker_tcb);
+    // One core: the "second core" is a task ONE priority above the main loop
+    // (variant S). Until R it shared the main loop's priority and FreeRTOS
+    // time-sliced the two at the 1 ms tick. R measured the result: the core
+    // full (worker 42%, main loop 38%, Bluetooth controller 17%), 52 of the
+    // 93.75 Opus encodes a second done, 2,300 context switches a second, and
+    // both tasks running from XIP flash at IPC 0.23 and 0.10. (Inferred, not
+    // measured: the switching keeps each task's code out of the cache.) Now an
+    // encode runs through, interrupted only by the controller and interrupts,
+    // and the main loop has the core whenever the worker waits. The worker
+    // waits by blocking, not spinning (port::delay_us, port_time_impl.h), or
+    // the main loop would never run. TinyUSB fills the speaker FIFO from the
+    // USB interrupt, so packets keep arriving while the main loop waits; the
+    // FIFO is sized for that wait (bl616_tusb_mem.h).
+    g_ds5_worker_task = xTaskCreateStatic(worker_thunk, "audio_worker",
+                                          stack_bytes / sizeof(StackType_t), nullptr,
+                                          g_ds5_main_task_priority + 1,
+                                          reinterpret_cast<StackType_t *>(stack), &g_worker_tcb);
 }
 
 } // namespace port

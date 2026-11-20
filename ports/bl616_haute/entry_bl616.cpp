@@ -33,10 +33,10 @@ extern "C" {
 void *__dso_handle = &__dso_handle;
 }
 
-// Main loop and audio worker share this priority so FreeRTOS time-slices the
-// two busy loops (port_bl616.cpp launch_worker). Everything that blocks -- the
-// Bluetooth controller (configMAX_PRIORITIES - 1), the timer service and the
-// debug heartbeat task -- runs above it and preempts.
+// The main loop's priority. The audio worker runs one above it (variant S,
+// port_bl616.cpp launch_worker) and blocks when it has no work; the Bluetooth
+// controller (configMAX_PRIORITIES - 1), the timer service and the debug
+// heartbeat task run above both and preempt.
 extern "C" const UBaseType_t g_ds5_main_task_priority = 4;
 
 namespace {

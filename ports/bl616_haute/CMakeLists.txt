@@ -168,6 +168,28 @@ foreach(_src ${_opus_src})
 endforeach()
 set_source_files_properties(${_opus_single_srcs} PROPERTIES
     COMPILE_OPTIONS "-include;${REPO_DIR}/ports/esp32s31/components/libopus/opus_single_precision.h;-fsingle-precision-constant")
+# Variant S: the CELT encoder's hot path runs from RAM. R measured one 10 ms
+# encode at 2.3 M cycles for 0.55 M instructions (IPC 0.23, 5 I$ and 5 D$
+# misses per 1000 instructions) with all of Opus in XIP flash: the encoder
+# waited on flash, and the worker managed 52 of the 93.75 encodes a second.
+# The Pico build keeps libopus in RAM for the same reason. These members' code
+# and constants are renamed into the SDK's .tcm_code.* input sections
+# (opus_to_ram.cmake), which its linker script places in RAM and its startup
+# copies there. The list is the encoder's per-frame path at complexity 0
+# (MDCT/FFT, band energies and quantisation, PVQ search and coding, the range
+# coder, bit allocation). The static mode tables (modes.c, 14.7 KB), SILK, the
+# analysis and the decoder stay in flash, to keep the heap.
+set(DS5_OPUS_RAM_MEMBERS
+    celt_encoder.c.obj bands.c.obj vq.c.obj cwrs.c.obj quant_bands.c.obj rate.c.obj
+    kiss_fft.c.obj mdct.c.obj entenc.c.obj entcode.c.obj laplace.c.obj mathops.c.obj celt.c.obj)
+string(REPLACE ";" "," _opus_ram_members_arg "${DS5_OPUS_RAM_MEMBERS}")
+add_custom_command(TARGET ds5_opus POST_BUILD
+    COMMAND ${CMAKE_COMMAND} "-DAR=${CMAKE_AR}" "-DRANLIB=${CMAKE_RANLIB}"
+            "-DOBJCOPY=${CMAKE_OBJCOPY}" "-DOBJDUMP=${CMAKE_OBJDUMP}"
+            "-DARCHIVE=$<TARGET_FILE:ds5_opus>" "-DMEMBERS=${_opus_ram_members_arg}"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/opus_to_ram"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/opus_to_ram.cmake"
+    VERBATIM)
 # ----------------------------------------------------------------------- app
 
 target_sources(app PRIVATE ${FW_SOURCES} ${BTSTACK_SOURCES} ${TINYUSB_SOURCES})

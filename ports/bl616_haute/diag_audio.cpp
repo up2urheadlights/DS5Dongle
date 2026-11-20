@@ -40,8 +40,20 @@ extern "C" {
 #include "bflb_mtimer.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "mm.h"
 #include "diag_log.h"
-}
+
+// Variant S: where the encoder's code actually ended up (CMakeLists.txt,
+// opus_to_ram.cmake). Declared by name only, for their addresses: the linker
+// does not check the types, and nothing here calls them.
+extern char __itcm_start__[], __itcm_end__[]; // SDK linker script: the RAM code section
+void celt_encode_with_ec(void);               // celt_encoder.c
+void quant_all_bands(void);                   // bands.c
+void clt_mdct_forward_c(void);                // mdct.c
+void opus_fft_impl(void);                     // kiss_fft.c
+void alg_quant(void);                         // vq.c
+void ec_enc_uint(void);                       // entenc.c
+}                                             // opus_encoder_ctl (opus.h) stays in flash
 
 extern port::Queue audio_fifo, audio_spk_fifo, haptics_fifo; // audio.cpp
 extern port::Queue send_fifo;                               // bt.cpp
@@ -455,6 +467,40 @@ const char *per_kinstr(char *buf, size_t cap, uint64_t miss, uint64_t acc, uint6
 }
 } // namespace
 
+namespace {
+// "RAM", "flash" or "?": which memory an address is in, as linked.
+const char *where(const void *p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if (a >= reinterpret_cast<uintptr_t>(__itcm_start__) && a < reinterpret_cast<uintptr_t>(__itcm_end__)) return "RAM";
+    if (a >= 0xA0000000u && a < 0xA0400000u) return "flash";
+    return "?";
+}
+
+// Once per stream: what variant S changed, read back from the running image
+// and the scheduler rather than restated from the source.
+void print_variant_s_line(uint32_t now_ms) {
+    TaskHandle_t w = xTaskGetHandle("audio_worker");
+    TaskHandle_t m = xTaskGetHandle("ds5_main");
+    tu_fifo_t *ff = tud_audio_get_ep_out_ff();
+    const void *fns[] = {reinterpret_cast<const void *>(&celt_encode_with_ec),
+                         reinterpret_cast<const void *>(&quant_all_bands),
+                         reinterpret_cast<const void *>(&clt_mdct_forward_c),
+                         reinterpret_cast<const void *>(&opus_fft_impl),
+                         reinterpret_cast<const void *>(&alg_quant),
+                         reinterpret_cast<const void *>(&ec_enc_uint),
+                         reinterpret_cast<const void *>(&opus_encoder_ctl)};
+    diag_logf_mon("[aud-s] t=%lu code: celt_encode_with_ec %s 0x%08lx, quant_all_bands %s, clt_mdct_forward_c %s,"
+                  " opus_fft_impl %s, alg_quant %s, ec_enc_uint %s, opus_encoder_ctl %s (flash expected) | RAM code"
+                  " section %lu B | priority worker %lu, main %lu | speaker FIFO %u B | heap free %lu B\r\n",
+                  (unsigned long) now_ms, where(fns[0]), (unsigned long) reinterpret_cast<uintptr_t>(fns[0]),
+                  where(fns[1]), where(fns[2]), where(fns[3]), where(fns[4]), where(fns[5]), where(fns[6]),
+                  (unsigned long) (__itcm_end__ - __itcm_start__),
+                  w != nullptr ? (unsigned long) uxTaskPriorityGet(w) : 0ul,
+                  m != nullptr ? (unsigned long) uxTaskPriorityGet(m) : 0ul,
+                  ff != nullptr ? (unsigned) tu_fifo_depth(ff) : 0u, (unsigned long) kfree_size(0));
+}
+} // namespace
+
 // Called by the monitor task once a second while a stream is open (diag_log.c).
 extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     hpm_enable();
@@ -475,6 +521,7 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     const Stats &l = g_last;
     const uint32_t now_us = now_us32();
     const uint32_t el_us = g_rep_last_us != 0 ? now_us - g_rep_last_us : 0;
+    if (g_rep_last_us == 0 || el_us > 2000000u) print_variant_s_line(now_ms); // a stream (re)opened
     g_rep_last_us = now_us;
     const unsigned el_ms = (el_us + 500) / 1000;
 

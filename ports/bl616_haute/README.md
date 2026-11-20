@@ -19,8 +19,8 @@ Stage 2 of the port:
 | Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker counts and CPU per task every second (`diag_audio.cpp`) |
 | Audio | Speaker and microphone, as on the other targets |
 
-CI builds the production image. The debug build presents the same device plus
-the log report.
+CI builds the production image and publishes it inside the flasher EXE (see
+Flash). The debug build presents the same device plus the log report.
 ## How it differs from the other targets
 
 - **One core.** The BL616 has a single E907. The audio worker that runs on a
@@ -89,8 +89,28 @@ gaps `0xFF`. Write it at `0x0` in one session.
 
 ## Flash
 
-Hold the button while plugging the adapter in (ROM USB bootloader, a serial
-port `VID_349B&PID_6160`), then write the merged image at `0x0` with
+CI publishes `ds5-bridge-haute-flasher-<sha>.exe`: the production image
+embedded in a guided Windows console program (`flasher/`). Double-click it; it
+asks for the adapter in boot mode (unplug, hold the button, plug in), finds the
+ROM's serial port by its USB id `VID_349B&PID_6160`, saves a full 4 MB backup
+next to the EXE (read twice and compared), erases and writes only from `0x0` to
+the image's end rounded up to 4 KB, then reads the whole flash back and checks
+every region, the untouched rest against the backup. Dragging a backup `.bin`
+onto it (or menu option 2) writes the backup back with the same check. It never
+sends an eFuse, chip-erase, reset or clock command (the protocol layer refuses
+them), and it refuses an image that would erase into the bond store at
+`0x378000`. `--self-test` runs every step against a simulated ROM without
+opening a port.
+
+The flasher speaks the BL616 boot ROM's UART ISP protocol itself, from
+Bouffalo's MIT-licensed `bflb-mcu-tool` (framing, command ids, the handshake and
+the flash set-up) and the logs of `BLFlashCommand` on this adapter, so it ships
+no Bouffalo binary. Build it with `flasher/build.ps1` (Visual Studio 2022 or
+later with C++); it embeds `build\ds5-bridge-haute-merged.bin` and runs the unit
+tests and the self-test.
+
+By hand: hold the button while plugging the adapter in (ROM USB bootloader, a
+serial port `VID_349B&PID_6160`), then write the merged image at `0x0` with
 Bouffalo's `BLFlashCommand` (in the SDK, `tools/bflb_tools/bouffalo_flash_cube`):
 
 ```powershell

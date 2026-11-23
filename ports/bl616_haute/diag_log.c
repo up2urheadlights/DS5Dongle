@@ -1359,6 +1359,14 @@ static void diag_task(void *arg)
         if ((int32_t)(now - next_health) >= 0) {
             next_health += DIAG_HEALTH_MS;
             print_task_health(now);
+            /* Variant V: every other health line (60 s), the control-request
+             * record and the configuration descriptor as served, whole, so a
+             * capture that starts late still sees how the host set up audio. */
+            static uint32_t health_n;
+            if ((health_n++ & 1U) == 0U) {
+                bl616_dcd_usbrec_print(now);
+                bl616_diag_cfg_dump(now);
+            }
         }
     }
 }

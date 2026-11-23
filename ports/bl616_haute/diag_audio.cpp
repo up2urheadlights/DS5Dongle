@@ -470,10 +470,48 @@ extern "C" int __wrap__Z24speaker_resample_processR16SpeakerResamplerPf(SpeakerR
     return n;
 }
 
+// Variant V: a drop injector, to settle whether the static IS the dropped
+// blocks. T and U measured 8-14 of the 93.75 speaker blocks a second never
+// encoded whenever the music was busy, and he heard static; with light
+// content, no drops. That is a correlation. Here the firmware drops blocks
+// itself, at a rate like the natural one, on a fixed schedule, so a steady
+// test tone (light content: no natural drops) is heard with and without them:
+// while the speaker stream is open, 20 s ON / 20 s OFF by uptime (ON when
+// uptime / 20 s is odd), and during ON every 9th encode is skipped (about
+// 10.4 blocks a second). A skipped encode returns an error, so speaker_proc()
+// queues nothing for that block: the same hole a natural drop leaves (the
+// block never reaches the encoder; the 0x39 report waits for the next two).
+// Each phase change is an [inject] line; [aud-q] counts them per second.
+namespace {
+constexpr uint32_t kInjectPhaseMs = 20000;
+constexpr uint32_t kInjectEvery = 9;
+uint32_t g_inj_calls, g_inj_skipped, g_inj_skipped_last, g_inj_phase_skipped;
+int g_inj_phase = -1; // -1 not yet decided, 0 OFF, 1 ON
+} // namespace
+
 extern "C" opus_int32 __real_opus_encode_float(OpusEncoder *st, const float *pcm, int frame_size,
                                                unsigned char *data, opus_int32 max_data_bytes);
 extern "C" opus_int32 __wrap_opus_encode_float(OpusEncoder *st, const float *pcm, int frame_size,
                                                unsigned char *data, opus_int32 max_data_bytes) {
+    {
+        const uint32_t now_ms = static_cast<uint32_t>(bflb_mtimer_get_time_ms());
+        const int on = (diag_cnt.stream_alt[1] != 0 && ((now_ms / kInjectPhaseMs) & 1u) != 0) ? 1 : 0;
+        if (on != g_inj_phase) {
+            diag_logf("[inject] t=%lu %s: %s (the phase before skipped %lu encodes)\r\n", (unsigned long) now_ms,
+                      on ? "ON" : "OFF",
+                      on ? "skipping 1 encode in 9 (about 10.4 blocks a second) until the next 20 s mark"
+                         : "the injector skips nothing until the next 20 s mark",
+                      (unsigned long) g_inj_phase_skipped);
+            g_inj_phase = on;
+            g_inj_phase_skipped = 0;
+            g_inj_calls = 0;
+        }
+        if (on && ++g_inj_calls % kInjectEvery == 0) {
+            ++g_inj_skipped;
+            ++g_inj_phase_skipped;
+            return OPUS_INTERNAL_ERROR;
+        }
+    }
     CpuNow c0{}, c1{};
     const bool have0 = self_now(&c0);
     const uint32_t t0 = now_us32();
@@ -853,12 +891,15 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     g_lvl_hap_last = lh;
     diag_logf_mon("[aud-q] t=%lu frames read +%lu (exp 48000/s) | pcm in ~%lu, to resample %lu, dropped ~%ld, now %u/2"
                   " | opus in %lu, to bt %lu, dropped %ld, now %u/2 | haptics in ~%lu, to bt %lu, dropped ~%ld, now %u/2"
-                  " | bt speaker frames +%lu (exp 45000/s) | send_fifo full at bt_write +%lu, now %u/10\r\n",
+                  " | bt speaker frames +%lu (exp 45000/s) | send_fifo full at bt_write +%lu, now %u/10"
+                  " | injected drops +%lu (injector %s)\r\n",
                   (unsigned long) now_ms, (unsigned long) frames_in, (unsigned long) pcm_in, (unsigned long) n_rs,
                   (long) pcm_drop, (unsigned) lp, (unsigned long) n_enc, (unsigned long) opus_out, (long) opus_drop,
                   (unsigned) lo, (unsigned long) pcm_in, (unsigned long) opus_out, (long) hap_drop, (unsigned) lh,
                   (unsigned long) (opus_out * 480u), (unsigned long) (s.send_full - l.send_full),
-                  (unsigned) send_fifo.level());
+                  (unsigned) send_fifo.level(), (unsigned long) (g_inj_skipped - g_inj_skipped_last),
+                  g_inj_phase == 1 ? "ON" : "OFF");
+    g_inj_skipped_last = g_inj_skipped;
 
     diag_logf_mon("[aud-bt] t=%lu reports 0x39 +%lu (exp 46.875/s) 0x36 +%lu 0x32 +%lu 0x31 +%lu other +%lu"
                   " | 0x39 packetCounter step != 2: +%lu | seq nibble repeats +%lu, gaps +%lu (bt.cpp's own writes"
@@ -925,4 +966,27 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     print_mic_line(now_ms, el_ms, s, l);
 
     g_last = s;
+}
+
+// Variant V: the configuration descriptor exactly as the host gets it (after
+// usb_hid_bl616.cpp's link-time rewrite), every 60 s, 32 bytes a line, so the
+// audio part can be compared byte for byte with the Pico build's and a real
+// DualSense's. tud_descriptor_configuration_cb here is the wrapped one.
+extern "C" void bl616_diag_cfg_dump(uint32_t now_ms) {
+    const uint8_t *d = tud_descriptor_configuration_cb(0);
+    if (d == nullptr) {
+        diag_logf_mon("[usbcfg] t=%lu no configuration descriptor\r\n", (unsigned long) now_ms);
+        return;
+    }
+    const unsigned total = static_cast<unsigned>(d[2] | (d[3] << 8));
+    diag_logf_mon("[usbcfg] t=%lu configuration descriptor as served: %u bytes, %u interfaces\r\n",
+                  (unsigned long) now_ms, total, static_cast<unsigned>(d[4]));
+    for (unsigned off = 0; off < total && off < 1024u; off += 32u) {
+        char line[32 * 3 + 1];
+        int n = 0;
+        for (unsigned i = off; i < off + 32u && i < total; i++) {
+            n += snprintf(line + n, sizeof(line) - n, "%02x ", d[i]);
+        }
+        diag_logf_mon("[usbcfg] %04x: %s\r\n", off, line);
+    }
 }

@@ -175,6 +175,11 @@ void bl616_dcd_iso_zlp_counts(uint32_t *soft, uint32_t *tx0_ignored);
  * the busiest 1 KB code blocks since the last one. Monitor task only. */
 void diag_prof_sample(uint32_t pc);
 void bl616_diag_prof_line(uint32_t now_ms, int streaming);
+/* dcd_bl616.c, variant V: every audio-related control request since boot and
+ * how it was answered ([usbrec] lines). diag_audio.cpp: the configuration
+ * descriptor exactly as served ([usbcfg] lines). Monitor task only. */
+void bl616_dcd_usbrec_print(uint32_t now_ms);
+void bl616_diag_cfg_dump(uint32_t now_ms);
 /* entry_bl616.cpp, variant P: one line of audio pipeline state (queue levels,
  * TinyUSB's speaker FIFO, the worker's state and stack). */
 void bl616_diag_audio_state(char *buf, uint32_t cap);

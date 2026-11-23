@@ -177,11 +177,21 @@ set_source_files_properties(${_opus_single_srcs} PROPERTIES
 # (opus_to_ram.cmake), which its linker script places in RAM and its startup
 # copies there. The list is the encoder's per-frame path at complexity 0
 # (MDCT/FFT, band energies and quantisation, PVQ search and coding, the range
-# coder, bit allocation). The static mode tables (modes.c, 14.7 KB), SILK, the
-# analysis and the decoder stay in flash, to keep the heap.
+# coder, bit allocation).
+# Variant U adds the rest of what runs every frame. T measured the encode at
+# 1.6 M cycles for 0.54 M instructions (IPC 0.32, 4 I$ and 3 D$ misses per 1000
+# instructions) and the core ~98% busy, 82-86 encodes a second of 93.75: still
+# too slow. Still in flash were the static mode tables every MDCT/FFT and band
+# loop reads (modes.c: twiddles, window, band and cache tables, 14.7 KB) and
+# opus_encode_float's own frame code (opus_encoder.c, 14.1 KB); and the whole
+# mic decoder (celt_decoder.c 7.1 KB, opus_decoder.c 3.7 KB, entdec.c), which
+# T never ran because the mic stream never opened. SILK and the analysis stay
+# in flash: complexity 0 and CELT-only never reach them. The debug build's log
+# ring is halved to make the room (diag_log.c).
 set(DS5_OPUS_RAM_MEMBERS
     celt_encoder.c.obj bands.c.obj vq.c.obj cwrs.c.obj quant_bands.c.obj rate.c.obj
-    kiss_fft.c.obj mdct.c.obj entenc.c.obj entcode.c.obj laplace.c.obj mathops.c.obj celt.c.obj)
+    kiss_fft.c.obj mdct.c.obj entenc.c.obj entcode.c.obj laplace.c.obj mathops.c.obj celt.c.obj
+    modes.c.obj opus_encoder.c.obj celt_decoder.c.obj opus_decoder.c.obj entdec.c.obj)
 string(REPLACE ";" "," _opus_ram_members_arg "${DS5_OPUS_RAM_MEMBERS}")
 add_custom_command(TARGET ds5_opus POST_BUILD
     COMMAND ${CMAKE_COMMAND} "-DAR=${CMAKE_AR}" "-DRANLIB=${CMAKE_RANLIB}"
@@ -302,6 +312,8 @@ if(DS5_BL616_DIAG_LOG)
                          -Wl,--wrap=tud_audio_n_read
                          -Wl,--wrap=tu_fifo_write_n_access_mode
                          -Wl,--wrap=_Z8bt_writePKht)
+    # Variant U: the pad's mic packets as main.cpp hands them to audio.cpp.
+    sdk_add_link_options(-Wl,--wrap=_Z13mic_add_queuePht)
     # FreeRTOS's context-switch trace hooks (FreeRTOSConfig.h): defined for
     # every unit that links the SDK's interface library, so the SDK's own
     # tasks.c sees it too.

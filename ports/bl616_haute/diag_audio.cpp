@@ -54,10 +54,17 @@ void clt_mdct_forward_c(void);                // mdct.c
 void opus_fft_impl(void);                     // kiss_fft.c
 void alg_quant(void);                         // vq.c
 void ec_enc_uint(void);                       // entenc.c
-}                                             // opus_encoder_ctl (opus.h) stays in flash
+// Variant U: the rest of the encoder's per-frame path, the static mode tables
+// and the mic decoder, also moved to RAM (CMakeLists.txt).
+void opus_custom_mode_create(void);           // modes.c (its tables are in the same object)
+void celt_decode_with_ec(void);               // celt_decoder.c
+void ec_dec_uint(void);                       // entdec.c
+}                                             // opus_encoder_ctl (opus_encoder.c): RAM since variant U
 
 extern port::Queue audio_fifo, audio_spk_fifo, haptics_fifo; // audio.cpp
+extern port::Queue mic_fifo, mic_decode_fifo;               // audio.cpp
 extern port::Queue send_fifo;                               // bt.cpp
+bool audio_mic_active();                                    // audio.cpp
 
 namespace {
 
@@ -209,6 +216,11 @@ struct Stats {
     uint64_t enc_c[C_N]; // own counters summed over the encodes (C_US unused: enc_cpu)
     uint32_t enc_len_min, enc_len_max, enc_fail; // min 0 = none this interval
     MinMax dec_wall;
+    uint32_t dec_fail; // variant U: opus_decode returned <= 0
+    // variant U: mic packets from the pad (main.cpp -> mic_add_queue)
+    uint32_t mic_pkts, mic_pkts_open, mic_bytes;
+    uint8_t mic_toc;
+    uint16_t mic_len;
     // bt_write
     uint32_t id39, id36, id32, id31, id_other, send_full, seq_repeat, seq_gap, pc_bad;
     uint32_t gap39_max_us, gap39_over32;
@@ -274,6 +286,123 @@ extern "C" void diag_task_switch_in(void *tcb) {
     }
     g_cur = s;
     read_all(g_in);
+}
+
+// ------------------------------------------------ variant U: PC sampler
+//
+// T measured the core about 98% busy while the speaker played (worker 50%,
+// main loop 30%, Bluetooth controller 17%; no IDLE time in any [cpu] line),
+// with each task's IPC falling as its cache misses rise. The [cpu] line says
+// which task; this says which code. Timer 0 (diag_log.c, every 997 us)
+// samples the interrupted program counter; the samples are counted per 1 KB
+// block of code, and every 5 s the busiest blocks are printed by start address.
+// Map an address to its functions with the build's ELF, staged next to the
+// image: riscv64-unknown-elf-nm -n -S <elf>, or addr2line -f -e <elf> <addr>.
+
+namespace {
+constexpr uint32_t kFlashBase = 0xA0000000u, kFlashSpan = 0x120000u; // XIP image (about 1.1 MB)
+constexpr uint32_t kRamBase = 0x62FC0000u, kRamSpan = 0x20000u;      // RAM code (the itcm section)
+constexpr uint32_t kRomBase = 0x90000000u, kRomSpan = 0x20000u;      // mask ROM (ROM API functions)
+constexpr uint32_t kBlockShift = 10;                                 // 1 KB blocks
+constexpr uint32_t kFlashBlocks = kFlashSpan >> kBlockShift;
+constexpr uint32_t kRamBlocks = kRamSpan >> kBlockShift;
+constexpr uint32_t kRomBlocks = kRomSpan >> kBlockShift;
+constexpr uint32_t kBlocks = kFlashBlocks + kRamBlocks + kRomBlocks;
+enum { P_FLASH, P_RAM, P_ROM, P_OTHER, P_N };
+uint16_t g_prof[kBlocks];
+uint32_t g_prof_task[kSlots + 1][P_N]; // per CPU slot; the last: no task (inside the scheduler)
+uint32_t g_prof_other;                 // samples outside all three ranges
+uint32_t g_prof_total;
+
+uint32_t block_address(uint32_t idx) {
+    if (idx < kFlashBlocks) return kFlashBase + (idx << kBlockShift);
+    idx -= kFlashBlocks;
+    if (idx < kRamBlocks) return kRamBase + (idx << kBlockShift);
+    idx -= kRamBlocks;
+    return kRomBase + (idx << kBlockShift);
+}
+} // namespace
+
+// Timer 0 interrupt: one sample.
+extern "C" void diag_prof_sample(uint32_t pc) {
+    uint32_t idx = kBlocks;
+    int kind = P_OTHER;
+    if (pc - kFlashBase < kFlashSpan) {
+        idx = (pc - kFlashBase) >> kBlockShift;
+        kind = P_FLASH;
+    } else if (pc - kRamBase < kRamSpan) {
+        idx = kFlashBlocks + ((pc - kRamBase) >> kBlockShift);
+        kind = P_RAM;
+    } else if (pc - kRomBase < kRomSpan) {
+        idx = kFlashBlocks + kRamBlocks + ((pc - kRomBase) >> kBlockShift);
+        kind = P_ROM;
+    }
+    if (idx < kBlocks) {
+        if (g_prof[idx] != 0xFFFFu) ++g_prof[idx];
+    } else {
+        ++g_prof_other;
+    }
+    const int slot = g_cur != nullptr ? static_cast<int>(g_cur - g_slots) : kSlots;
+    ++g_prof_task[slot][kind];
+    ++g_prof_total;
+}
+
+// Monitor task, every 5 s: the busiest blocks since the last line, then zero.
+extern "C" void bl616_diag_prof_line(uint32_t now_ms, int streaming) {
+    constexpr int kTop = 24;
+    uint32_t top_idx[kTop];
+    uint16_t top_n[kTop];
+    int nt = 0;
+    for (uint32_t i = 0; i < kBlocks; i++) {
+        const uint16_t c = g_prof[i];
+        if (c == 0 || (nt == kTop && c <= top_n[kTop - 1])) continue;
+        int p = nt < kTop ? nt++ : kTop - 1;
+        while (p > 0 && top_n[p - 1] < c) {
+            top_n[p] = top_n[p - 1];
+            top_idx[p] = top_idx[p - 1];
+            --p;
+        }
+        top_n[p] = c;
+        top_idx[p] = i;
+    }
+    static uint32_t task[kSlots + 1][P_N];
+    static char names[kSlots][configMAX_TASK_NAME_LEN];
+    uint32_t total = 0;
+    locked([&] {
+        memcpy(task, g_prof_task, sizeof(task));
+        for (int i = 0; i < kSlots; i++) memcpy(names[i], g_slots[i].name, sizeof(names[i]));
+        total = g_prof_total;
+        memset(g_prof, 0, sizeof(g_prof));
+        memset(g_prof_task, 0, sizeof(g_prof_task));
+        g_prof_other = 0;
+        g_prof_total = 0;
+    });
+    uint32_t kind_sum[P_N] = {};
+    for (int s = 0; s <= kSlots; s++)
+        for (int k = 0; k < P_N; k++) kind_sum[k] += task[s][k];
+    static char buf[1000];
+    const uint32_t t = total ? total : 1u;
+    int n = snprintf(buf, sizeof(buf),
+                     "[prof] t=%lu last 5 s%s: %lu samples | flash %lu%% RAM code %lu%% ROM %lu%% other %lu%%"
+                     " | per task, samples in flash/RAM/ROM/other:",
+                     (unsigned long) now_ms, streaming ? " (a stream open at the end)" : "", (unsigned long) total,
+                     (unsigned long) (kind_sum[P_FLASH] * 100u / t), (unsigned long) (kind_sum[P_RAM] * 100u / t),
+                     (unsigned long) (kind_sum[P_ROM] * 100u / t), (unsigned long) (kind_sum[P_OTHER] * 100u / t));
+    for (int s = 0; s <= kSlots && n > 0 && n < static_cast<int>(sizeof(buf)) - 64; s++) {
+        const uint32_t sum = task[s][P_FLASH] + task[s][P_RAM] + task[s][P_ROM] + task[s][P_OTHER];
+        if (sum == 0) continue;
+        n += snprintf(buf + n, sizeof(buf) - n, " %s %lu/%lu/%lu/%lu;", s < kSlots ? names[s] : "(scheduler)",
+                      (unsigned long) task[s][P_FLASH], (unsigned long) task[s][P_RAM],
+                      (unsigned long) task[s][P_ROM], (unsigned long) task[s][P_OTHER]);
+    }
+    if (n > 0 && n < static_cast<int>(sizeof(buf)) - 40) {
+        n += snprintf(buf + n, sizeof(buf) - n, " | busiest 1 KB blocks, start:samples");
+    }
+    for (int i = 0; i < nt && n > 0 && n < static_cast<int>(sizeof(buf)) - 24; i++) {
+        n += snprintf(buf + n, sizeof(buf) - n, " %08lx:%u", (unsigned long) block_address(top_idx[i]),
+                      static_cast<unsigned>(top_n[i]));
+    }
+    diag_logf_mon("%s\r\n", buf);
 }
 
 // --------------------------------------------------------- the wrappers
@@ -375,8 +504,27 @@ extern "C" int __wrap_opus_decode(OpusDecoder *st, const unsigned char *data, op
     const uint32_t t0 = now_us32();
     const int n = __real_opus_decode(st, data, len, pcm, frame_size, decode_fec);
     const uint32_t dt = now_us32() - t0;
-    locked([&] { g_st.dec_wall.add(dt); });
+    locked([&] {
+        g_st.dec_wall.add(dt);
+        if (n <= 0) ++g_st.dec_fail;
+    });
     return n;
+}
+
+// Variant U: every mic packet the pad sends (main.cpp's input-report handler
+// calls mic_add_queue with the Opus payload), counted whether or not the mic
+// stream is open (mic_add_queue drops it when it is not).
+extern "C" void __real__Z13mic_add_queuePht(uint8_t *data, uint16_t len);
+extern "C" void __wrap__Z13mic_add_queuePht(uint8_t *data, uint16_t len) {
+    const bool open = audio_mic_active();
+    locked([&] {
+        ++g_st.mic_pkts;
+        if (open) ++g_st.mic_pkts_open;
+        g_st.mic_bytes += len;
+        g_st.mic_len = len;
+        if (data != nullptr && len > 0) g_st.mic_toc = data[0];
+    });
+    __real__Z13mic_add_queuePht(data, len);
 }
 
 extern "C" void __real__Z8bt_writePKht(const uint8_t *data, uint16_t len);
@@ -489,12 +637,19 @@ void print_variant_s_line(uint32_t now_ms) {
                          reinterpret_cast<const void *>(&opus_fft_impl),
                          reinterpret_cast<const void *>(&alg_quant),
                          reinterpret_cast<const void *>(&ec_enc_uint),
-                         reinterpret_cast<const void *>(&opus_encoder_ctl)};
+                         reinterpret_cast<const void *>(&opus_encoder_ctl),
+                         reinterpret_cast<const void *>(&__real_opus_encode_float),
+                         reinterpret_cast<const void *>(&opus_custom_mode_create),
+                         reinterpret_cast<const void *>(&__real_opus_decode),
+                         reinterpret_cast<const void *>(&celt_decode_with_ec),
+                         reinterpret_cast<const void *>(&ec_dec_uint)};
     diag_logf_mon("[aud-s] t=%lu code: celt_encode_with_ec %s 0x%08lx, quant_all_bands %s, clt_mdct_forward_c %s,"
-                  " opus_fft_impl %s, alg_quant %s, ec_enc_uint %s, opus_encoder_ctl %s (flash expected) | RAM code"
-                  " section %lu B | priority worker %lu, main %lu | speaker FIFO %u B | heap free %lu B\r\n",
+                  " opus_fft_impl %s, alg_quant %s, ec_enc_uint %s, opus_encoder_ctl %s; variant U, RAM expected:"
+                  " opus_encode_float %s, modes (tables) %s, opus_decode %s, celt_decode_with_ec %s, ec_dec_uint %s"
+                  " | RAM code section %lu B | priority worker %lu, main %lu | speaker FIFO %u B | heap free %lu B\r\n",
                   (unsigned long) now_ms, where(fns[0]), (unsigned long) reinterpret_cast<uintptr_t>(fns[0]),
                   where(fns[1]), where(fns[2]), where(fns[3]), where(fns[4]), where(fns[5]), where(fns[6]),
+                  where(fns[7]), where(fns[8]), where(fns[9]), where(fns[10]), where(fns[11]),
                   (unsigned long) (__itcm_end__ - __itcm_start__),
                   w != nullptr ? (unsigned long) uxTaskPriorityGet(w) : 0ul,
                   m != nullptr ? (unsigned long) uxTaskPriorityGet(m) : 0ul,
@@ -548,6 +703,66 @@ extern "C" void bl616_diag_sched_line(uint32_t now_ms, int streaming) {
     last.handoff_waits = s.handoff_waits;
     last.handoff_timeouts = s.handoff_timeouts;
 }
+
+namespace {
+// Variant U: the mic path end to end, once a second while the mic interface is
+// open or anything moved on it. T measured: itf 2 at alt 1 only for 7-9 ms at
+// a time (53385-53394, 122750-122757, 131061-131069), ep 0x82 armed 3 times,
+// len=0 each, completed 0 times. Expected while recording: about 1000 data
+// packets a second of 188-196 B, pad mic packets about 100 a second.
+uint32_t g_mic_last_in_bytes, g_mic_last_soft, g_mic_last_tx0, g_mic_last_done;
+
+void print_mic_line(uint32_t now_ms, unsigned el_ms, const Stats &s, const Stats &l) {
+    uint32_t in_bytes = 0, inmps2 = 0, ise = 0, sfn = 0;
+    int zlp_waiting = 0;
+    bl616_dcd_diag_mic(&in_bytes, &inmps2, &ise, &sfn, &zlp_waiting);
+    uint32_t soft = 0, tx0 = 0;
+    bl616_dcd_iso_zlp_counts(&soft, &tx0);
+    const uint32_t done = diag_cnt.usb_done_in[2];
+    const uint32_t d_done = done - g_mic_last_done, d_soft = soft - g_mic_last_soft;
+    const uint32_t d_bytes = in_bytes - g_mic_last_in_bytes, d_tx0 = tx0 - g_mic_last_tx0;
+    const uint32_t d_pkts = s.mic_pkts - l.mic_pkts;
+    const uint8_t alt = diag_cnt.stream_alt[2];
+    g_mic_last_done = done;
+    g_mic_last_soft = soft;
+    g_mic_last_in_bytes = in_bytes;
+    g_mic_last_tx0 = tx0;
+    if (alt == 0 && d_done == 0 && d_pkts == 0 && ise == 0) return;
+
+    // RFC 6716 TOC byte: config (bits 7-3) 0-11 SILK, 12-15 hybrid, 16-31 CELT;
+    // bit 2 stereo; bits 1-0 frames per packet code.
+    const uint8_t toc = s.mic_toc;
+    const unsigned config = toc >> 3;
+    static const char *const celt_ms[4] = {"2.5", "5", "10", "20"};
+    char tocs[64];
+    if (s.mic_pkts == 0) {
+        snprintf(tocs, sizeof(tocs), "none yet");
+    } else if (config >= 16) {
+        snprintf(tocs, sizeof(tocs), "0x%02x = CELT %s ms, %s, code %u", toc, celt_ms[config & 3u],
+                 (toc & 4u) ? "stereo" : "mono", toc & 3u);
+    } else {
+        snprintf(tocs, sizeof(tocs), "0x%02x = %s config %u, %s, code %u", toc, config >= 12 ? "hybrid" : "SILK",
+                 config, (toc & 4u) ? "stereo" : "mono", toc & 3u);
+    }
+    tu_fifo_t *ff = tud_audio_get_ep_in_ff();
+    const uint32_t n_dec = s.dec_wall.n - l.dec_wall.n;
+    diag_logf_mon("[mic] t=%lu in %u ms: itf2 alt %u, host mic open %s | usb ep 0x82: data packets +%lu (+%lu B,"
+                  " exp ~1000 x 192 B/s), zero-length done by the driver +%lu, TX0BYTE irqs ignored +%lu, zero-length"
+                  " waiting %s; INMPS2 0x%08lx (bit 15 TX0BYTE %s), ISE 0x%08lx, frame %lu | usb mic fifo %u of %u B"
+                  " | pad mic packets +%lu (while open +%lu, +%lu B, last %u B, TOC %s) | queues mic %u/8,"
+                  " decoded %u/8 | decodes +%lu fail +%lu wall avg %lu max %lu us\r\n",
+                  (unsigned long) now_ms, el_ms, (unsigned) alt, audio_mic_active() ? "yes" : "no",
+                  (unsigned long) (d_done >= d_soft ? d_done - d_soft : 0u), (unsigned long) d_bytes,
+                  (unsigned long) d_soft, (unsigned long) d_tx0, zlp_waiting ? "yes" : "no", (unsigned long) inmps2,
+                  (inmps2 & (1u << 15)) ? "PENDING" : "clear", (unsigned long) ise, (unsigned long) sfn,
+                  ff != nullptr ? (unsigned) tu_fifo_count(ff) : 0u, ff != nullptr ? (unsigned) tu_fifo_depth(ff) : 0u,
+                  (unsigned long) d_pkts, (unsigned long) (s.mic_pkts_open - l.mic_pkts_open),
+                  (unsigned long) (s.mic_bytes - l.mic_bytes), (unsigned) s.mic_len, tocs,
+                  (unsigned) mic_fifo.level(), (unsigned) mic_decode_fifo.level(), (unsigned long) n_dec,
+                  (unsigned long) (s.dec_fail - l.dec_fail), (unsigned long) avg(s.dec_wall, l.dec_wall),
+                  (unsigned long) s.dec_wall.max);
+}
+} // namespace
 
 // Called by the monitor task once a second while a stream is open (diag_log.c).
 extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
@@ -706,6 +921,8 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     }
     g_cpu_last_switches = switches;
     diag_logf_mon("%s\r\n", buf);
+
+    print_mic_line(now_ms, el_ms, s, l);
 
     g_last = s;
 }

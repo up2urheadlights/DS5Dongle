@@ -90,7 +90,10 @@ struct diag_counters diag_cnt;
 
 /* ------------------------------------------------------------ persistence */
 
-#define DIAG_RING_SIZE  65536U /* power of two */
+/* Variant U: 32 KB (was 64 KB), to give the heap the room the Opus code moved
+ * into RAM takes (CMakeLists.txt). The capture reads the ring continuously;
+ * 32 KB is still about 12 s of streaming log. */
+#define DIAG_RING_SIZE  32768U /* power of two */
 #define DIAG_RING_MASK  (DIAG_RING_SIZE - 1U)
 #define DIAG_MAGIC      0x44474C35U /* "DGL5": the crumb layout changed in variant T */
 #define BOOT2_RAM_TOUCHED 0x62FE8800U /* see the file comment */
@@ -107,7 +110,7 @@ struct diag_crumbs {
     uint32_t bt_last_tx; /* H4 type << 16 | opcode (command) or handle (ACL) */
     uint32_t reset_reason;
     uint32_t reset_ms;
-    uint32_t hwtimer_ms; /* last run of the timer interrupt (100 ms period) */
+    uint32_t hwtimer_ms; /* last run of the timer interrupt (997 us period since variant U) */
     uint32_t wdt_cnt;    /* watchdog counter at that run */
     /* Variant P */
     uint32_t bt_disc;       /* last HCI Disconnection Complete: reason | 0x100 (0 = none this boot) */
@@ -868,7 +871,7 @@ static void __attribute__((noreturn)) stall_reset(uint32_t reason, const char *w
 
 /* ----------------------------------------------------- timer interrupt */
 
-/* Timer 0, every 100 ms, at the highest interrupt level. It catches the one
+/* Timer 0, at the highest interrupt level (period below). It catches the one
  * stop the monitor task cannot report: the scheduler itself no longer running
  * the monitor (scheduler suspended, a task spinning above it) while interrupts
  * are still taken. It cannot catch a stop with interrupts masked or inside an
@@ -877,7 +880,14 @@ static void __attribute__((noreturn)) stall_reset(uint32_t reason, const char *w
  * MIE, so no interrupt of any level is taken then. That case is the hardware
  * watchdog's alone; the crumb hwtimer_ms tells it apart afterwards (it stops
  * advancing when interrupts stop). */
-#define DIAG_HWTIMER_PERIOD_US 100000U
+/* Variant U: every 997 us instead of 100 ms, and each interrupt also takes one
+ * program-counter sample for the [prof] line (diag_prof_sample). 997, not
+ * 1000: a period that is not a whole number of FreeRTOS's 1 ms ticks drifts
+ * through the tick instead of always sampling the same moment after it. The
+ * interrupt does not nest, so time inside other interrupt handlers and inside
+ * FreeRTOS critical sections (interrupts masked) is sampled at the instruction
+ * that follows them, not where it was spent. */
+#define DIAG_HWTIMER_PERIOD_US 997U
 #define DIAG_STALL_RESET_MS    3000U
 
 static struct bflb_device_s *g_hwtimer;
@@ -889,6 +899,11 @@ static void hwtimer_isr(int irq, void *arg)
     (void)arg;
     if (bflb_timer_get_compint_status(g_hwtimer, TIMER_COMP_ID_0)) {
         bflb_timer_compint_clear(g_hwtimer, TIMER_COMP_ID_0);
+    }
+    {
+        uint32_t pc;
+        __asm__ volatile("csrr %0, mepc" : "=r"(pc));
+        diag_prof_sample(pc);
     }
     volatile struct diag_persist *p = g_p;
     if (p == NULL) {
@@ -928,7 +943,7 @@ static void timers_init(void)
         bflb_timer_start(g_probe_1k);
     }
 
-    /* Timer 0: XTAL 40 MHz / 40 = 1 MHz, match every 100 ms, reload. */
+    /* Timer 0: XTAL 40 MHz / 40 = 1 MHz, match every DIAG_HWTIMER_PERIOD_US, reload. */
     g_hwtimer = bflb_device_get_by_name(BFLB_NAME_TIMER0);
     if (g_hwtimer != NULL) {
         struct bflb_timer_config_s c = {
@@ -948,9 +963,9 @@ static void timers_init(void)
         bflb_irq_enable(g_hwtimer->irq_num);
         bflb_timer_start(g_hwtimer);
     }
-    diag_logf("[diag] timers: watchdog regs %s, 1 kHz probe on timer1 %s, stall interrupt on timer0 %s\r\n",
+    diag_logf("[diag] timers: watchdog regs %s, 1 kHz probe on timer1 %s, stall interrupt + PC sampler on timer0 %s\r\n",
               g_wdt_base != 0U ? "found" : "NOT FOUND", g_probe_1k != NULL ? "started" : "NOT FOUND",
-              g_hwtimer != NULL ? "started (100 ms, top level)" : "NOT FOUND");
+              g_hwtimer != NULL ? "started (997 us, top level)" : "NOT FOUND");
 }
 
 static uint32_t g_probe_last_cnt, g_probe_last_ms;
@@ -1338,6 +1353,8 @@ static void diag_task(void *arg)
             print_bt_line(now);
             print_usb_lines(now);
             print_wdt_lines(now);
+            /* Variant U: where the core spent the last 5 s, by code address. */
+            bl616_diag_prof_line(now, diag_cnt.stream_alt[1] != 0U || diag_cnt.stream_alt[2] != 0U);
         }
         if ((int32_t)(now - next_health) >= 0) {
             next_health += DIAG_HEALTH_MS;

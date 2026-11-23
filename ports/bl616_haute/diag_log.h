@@ -166,6 +166,15 @@ uint32_t bl616_dcd_diag_check_silence(uint32_t now_ms, char *why, uint32_t cap);
 /* dcd_bl616.c, variant P: every DCD endpoint state, the controller's FIFO,
  * VDMA and interrupt registers, and the last USB events, as log lines. */
 void bl616_dcd_diag_dump(const char *why);
+/* dcd_bl616.c, variant U: the mic endpoint (EP2, isochronous IN) for the [mic]
+ * line, and the zero-length transfers the driver completed itself. */
+void bl616_dcd_diag_mic(uint32_t *in_bytes, uint32_t *inmps2, uint32_t *ise, uint32_t *sfn, int *zlp_waiting);
+void bl616_dcd_iso_zlp_counts(uint32_t *soft, uint32_t *tx0_ignored);
+/* diag_audio.cpp, variant U: one program-counter sample, from the timer 0
+ * interrupt (mepc = where the interrupted code was), and the [prof] line with
+ * the busiest 1 KB code blocks since the last one. Monitor task only. */
+void diag_prof_sample(uint32_t pc);
+void bl616_diag_prof_line(uint32_t now_ms, int streaming);
 /* entry_bl616.cpp, variant P: one line of audio pipeline state (queue levels,
  * TinyUSB's speaker FIFO, the worker's state and stack). */
 void bl616_diag_audio_state(char *buf, uint32_t cap);

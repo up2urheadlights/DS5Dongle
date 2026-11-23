@@ -105,10 +105,24 @@ typedef struct {
     volatile bool active;
     uint8_t *buf;
     uint16_t len;
+    /* Variant U: an isochronous IN transfer of zero bytes, completed by this
+     * driver one frame later instead of by the controller (iso_zlp_service). */
+    volatile bool zlp_deferred;
+    uint32_t zlp_sfn; /* SOF frame number when it was armed */
+    uint32_t zlp_us;  /* machine timer when it was armed */
 } ep_state_t;
 
 static ep_state_t ep_in[EP_COUNT];
 static ep_state_t ep_out[EP_COUNT];
+
+/* Variant U, production too: isochronous IN zero-length transfers completed by
+ * the driver (iso_zlp_service), and zero-length-sent interrupts that arrived
+ * for an isochronous IN endpoint and were ignored. */
+static volatile uint32_t g_iso_zlp_soft;
+static volatile uint32_t g_iso_tx0_ignored;
+#if DS5_BL616_DIAG_LOG
+static volatile uint32_t g_iso_in_bytes; /* EP2 data bytes completed */
+#endif
 
 /* The VDMA writes the SETUP packet here; keep it out of the data cache. */
 static __attribute__((section(".noncacheable"), aligned(4))) uint8_t setup_buf[8];
@@ -435,6 +449,71 @@ static inline void send_zlp(uint8_t ep_idx)
     putreg32(regval, BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
 }
 
+/* Withdraws a zero-length IN request the controller has not sent, and clears
+ * its sent-status bit. Variant T's log read INMPS2 = 0x000080c4 at the second
+ * and third mic opens (t=122750, 131062): the TX0BYTE bit set at the first
+ * open (t=53386) was still pending 69 s later. */
+static inline void cancel_zlp(uint8_t ep_idx)
+{
+    uint32_t regval = getreg32(BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
+    if (regval & USB_TX0BYTE_IEP1) {
+        putreg32(regval & ~USB_TX0BYTE_IEP1, BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
+    }
+    putreg32(1u << (ep_idx - 1), BFLB_USB_BASE + USB_DEV_TXZ_OFFSET);
+}
+
+/* Variant U: isochronous IN with nothing to send.
+ *
+ * TinyUSB's audio driver arms a zero-length IN transfer when the mic stream
+ * opens (audio_device.c, audiod_set_interface: "Schedule first transmit ...
+ * a ZLP is loaded"), and again whenever its FIFO is empty, and it moves on to
+ * real samples only when that transfer completes. This driver used to send it
+ * with the controller's TX0BYTE request and complete it on the TX0BYTE
+ * interrupt. Variant T measured the result: ep 0x82 armed 3 times, all
+ * len=0, completed 0 times in 3.5 minutes, the TX0BYTE request still pending
+ * at the next open; so the mic endpoint never carried a sample.
+ *
+ * Here the zero-length transfer is not handed to the controller at all. It is
+ * completed by the driver once the bus has moved on a frame (the SOF frame
+ * number changed, or 1 ms passed), from the USB interrupt and from the main
+ * loop (bl616_dcd_poll). TinyUSB then arms the next packet from its FIFO,
+ * which audio_loop() fills one 1 ms slice at a time. An IN token that finds
+ * the FIFO empty in that one frame gets whatever the controller sends for an
+ * empty isochronous FIFO, which isochronous transfers tolerate.
+ *
+ * Returns a bit per endpoint number whose transfer is now complete; the
+ * caller reports them (with the controller interrupt masked or from it). */
+static uint8_t iso_zlp_take_due(void)
+{
+    uint8_t due = 0;
+    uint32_t const sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+    uint32_t const us = (uint32_t)bflb_mtimer_get_time_us();
+    for (uint8_t i = 1; i < EP_COUNT; i++) {
+        ep_state_t *ep = &ep_in[i];
+        if (!ep->zlp_deferred) {
+            continue;
+        }
+        if (sfn == ep->zlp_sfn && (uint32_t)(us - ep->zlp_us) < 1000u) {
+            continue;
+        }
+        ep->zlp_deferred = false;
+        ep->active = false;
+        g_iso_zlp_soft++;
+        due |= (uint8_t)(1u << i);
+    }
+    return due;
+}
+
+static void iso_zlp_report(uint8_t due, bool in_isr)
+{
+    for (uint8_t i = 1; i < EP_COUNT; i++) {
+        if (due & (1u << i)) {
+            DIAG(diag_cnt.usb_done_in[i]++; diag_iso_trace(true, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, 0));
+            dcd_event_xfer_complete(0, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, XFER_RESULT_SUCCESS, in_isr);
+        }
+    }
+}
+
 static uint32_t group_intstatus(uint8_t group)
 {
     switch (group) {
@@ -703,13 +782,33 @@ bool bl616_dcd_started(void)
 
 /* Main loop (bt_transport_poll): if Bluetooth has not come up 20 s after
  * boot, start USB anyway so a keyboard-only or unpaired adapter still
- * enumerates. Normally bl616_dcd_start() has already run. */
+ * enumerates. Normally bl616_dcd_start() has already run.
+ * Variant U: also completes a deferred isochronous zero-length IN transfer
+ * whose frame has passed (iso_zlp_take_due), in case no USB interrupt came. */
 void bl616_dcd_poll(void)
 {
-    if (!g_started && bflb_mtimer_get_time_ms() >= 20000u) {
-        printf("[USB] Bluetooth not up after 20 s; starting USB anyway\r\n");
-        bl616_dcd_start();
+    if (!g_started) {
+        if (bflb_mtimer_get_time_ms() >= 20000u) {
+            printf("[USB] Bluetooth not up after 20 s; starting USB anyway\r\n");
+            bl616_dcd_start();
+        }
+        return;
     }
+    uintptr_t const flags = bflb_irq_save();
+    uint8_t const due = iso_zlp_take_due();
+    bflb_irq_restore(flags);
+    if (due != 0) {
+        iso_zlp_report(due, false);
+    }
+}
+
+/* Variant U: totals since boot for the [mic] line and the production record:
+ * isochronous zero-length IN transfers the driver completed itself, and
+ * TX0BYTE interrupts ignored on an isochronous IN endpoint. */
+void bl616_dcd_iso_zlp_counts(uint32_t *soft, uint32_t *tx0_ignored)
+{
+    *soft = g_iso_zlp_soft;
+    *tx0_ignored = g_iso_tx0_ignored;
 }
 
 /* ------------------------------------------------------------ controller API */
@@ -826,10 +925,14 @@ static bool ep_configure(tusb_desc_endpoint_t const *desc)
     ep->type = type;
     ep->enable = true;
     ep->active = false;
+    ep->zlp_deferred = false;
 
     if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
         set_inep_mps(ep_idx, mps);
         set_mult(ep_idx, 0);
+        /* A zero-length request left from an earlier opening of this
+         * endpoint would otherwise go out, and complete, under the new one. */
+        cancel_zlp(ep_idx);
     } else {
         set_outep_mps(ep_idx, mps);
     }
@@ -918,11 +1021,13 @@ void dcd_edpt_close_all(uint8_t rhport)
     for (uint8_t i = 1; i < EP_COUNT; i++) {
         ep_in[i].enable = false;
         ep_in[i].active = false;
+        ep_in[i].zlp_deferred = false;
         ep_out[i].enable = false;
         ep_out[i].active = false;
         if (g_started) {
             vdma_stop((uint8_t)(i - 1));
             reset_fifo((uint8_t)(i - 1));
+            cancel_zlp(i);
         }
     }
 }
@@ -971,7 +1076,13 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
     ep->active = true;
     DIAG(diag_iso_trace(false, ep_addr, total_bytes, total_bytes));
     if (in) {
-        if (total_bytes == 0) {
+        if (total_bytes == 0 && ep->type == TUSB_XFER_ISOCHRONOUS) {
+            /* Variant U: completed by this driver one frame later
+             * (iso_zlp_take_due), not by the controller. */
+            ep->zlp_sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+            ep->zlp_us = (uint32_t)bflb_mtimer_get_time_us();
+            __atomic_store_n(&ep->zlp_deferred, true, __ATOMIC_SEQ_CST);
+        } else if (total_bytes == 0) {
             send_zlp(ep_idx); /* completes on the TX0BYTE interrupt */
         } else {
             if (addr_is_cached(buffer)) {
@@ -1132,6 +1243,31 @@ void bl616_dcd_diag_waits(uint32_t *timeouts, uint32_t *cx_preempted)
 {
     *timeouts = g_wait_timeouts;
     *cx_preempted = g_cx_vdma_preempted;
+}
+
+/* Variant U, the [mic] line: EP2 (mic, isochronous IN) data bytes completed
+ * since boot; its INMPS register (bit 15 = a zero-length request pending);
+ * DEV_ISE, the controller's per-endpoint isochronous error bits (bits 0-3
+ * abort error EP1-4, bits 16-19 sequence error EP1-4), read and then written
+ * back to clear it, ASSUMING write-one-to-clear as DEV_TXZ/RXZ are (not
+ * verified: if a bit shows on every line, the write did not clear it); the SOF
+ * frame number;
+ * and whether a driver-completed zero-length transfer is waiting. */
+void bl616_dcd_diag_mic(uint32_t *in_bytes, uint32_t *inmps2, uint32_t *ise, uint32_t *sfn, int *zlp_waiting)
+{
+    *in_bytes = g_iso_in_bytes;
+    if (!g_started) {
+        *inmps2 = *ise = *sfn = 0;
+        *zlp_waiting = 0;
+        return;
+    }
+    *inmps2 = getreg32(BFLB_USB_BASE + USB_DEV_INMPS2_OFFSET);
+    *ise = getreg32(BFLB_USB_BASE + USB_DEV_ISE_OFFSET);
+    if (*ise != 0) {
+        putreg32(*ise, BFLB_USB_BASE + USB_DEV_ISE_OFFSET);
+    }
+    *sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+    *zlp_waiting = ep_in[2].zlp_deferred ? 1 : 0;
 }
 
 /* Variant P. Called by the monitor task every 250 ms. The host is "talking"
@@ -1357,6 +1493,16 @@ void dcd_int_handler(uint8_t rhport)
     uint32_t status;
     DIAG(g_diag_last_irq_ms = (uint32_t)bflb_mtimer_get_time_ms());
 
+    /* Variant U: a deferred isochronous zero-length IN whose frame has
+     * passed. EP4's input reports alone interrupt every 4 ms; the main loop
+     * (bl616_dcd_poll) covers the rest. */
+    {
+        uint8_t const due = iso_zlp_take_due();
+        if (due != 0) {
+            iso_zlp_report(due, true);
+        }
+    }
+
     if (dev_intstatus & USB_INT_G0) {
         status = group_intstatus(0);
         if (status & USB_CX_SETUP_INT) {
@@ -1418,6 +1564,13 @@ void dcd_int_handler(uint8_t rhport)
             for (uint8_t i = 1; i < EP_COUNT; i++) {
                 if (txz & (1u << (i - 1))) {
                     putreg32((1u << (i - 1)), BFLB_USB_BASE + USB_DEV_TXZ_OFFSET);
+                    if (ep_in[i].type == TUSB_XFER_ISOCHRONOUS) {
+                        /* Variant U: never requested for an isochronous IN
+                         * (iso_zlp_take_due completes those); a data
+                         * transfer may be running, so do not end it. */
+                        g_iso_tx0_ignored++;
+                        continue;
+                    }
                     ep_in[i].active = false;
                     DIAG(diag_cnt.usb_done_in[i]++; diag_iso_trace(true, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, 0));
                     dcd_event_xfer_complete(0, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, XFER_RESULT_SUCCESS, true);
@@ -1507,7 +1660,7 @@ void dcd_int_handler(uint8_t rhport)
                 if (ep_in[ep_idx].active) {
                     ep_in[ep_idx].active = false;
                     uint32_t const n = ep_in[ep_idx].len - vdma_remain(fifo);
-                    DIAG(diag_cnt.usb_done_in[ep_idx]++;
+                    DIAG(diag_cnt.usb_done_in[ep_idx]++; if (ep_idx == 2) { g_iso_in_bytes += n; }
                          diag_iso_trace(true, (uint8_t)(ep_idx | TUSB_DIR_IN_MASK), n, ep_in[ep_idx].len));
                     dcd_event_xfer_complete(0, (uint8_t)(ep_idx | TUSB_DIR_IN_MASK), n, XFER_RESULT_SUCCESS, true);
                 } else if (ep_out[ep_idx].active) {

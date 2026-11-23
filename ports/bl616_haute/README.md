@@ -16,7 +16,7 @@ Stage 2 of the port:
 | Bond store | BTstack two-bank TLV in its own flash region (`board_haute.h`) |
 | USB to the PC | TinyUSB with this port's controller driver (`src/port/bl616/dcd_bl616.c`, adapted from the Bouffalo SDK's Apache-2.0 driver) |
 | Wake keyboard | Collections inside the DualSense HID interface (`src/port/bl616/usb_hid_bl616.cpp`), see below |
-| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker counts and CPU per task every second (`diag_audio.cpp`) |
+| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker and mic counts and CPU per task every second, and every 5 s the busiest code by address from a ~1 kHz program-counter sampler (`diag_audio.cpp`) |
 | Audio | Speaker and microphone, as on the other targets |
 
 CI builds the production image. The debug build presents the same device plus
@@ -38,13 +38,24 @@ the log report.
   watchdog, stall or fault reset the previous boot's log could not be read
   without pairing again. A debug boot that follows such a reset does not apply
   those disconnects (`diag_probes.c`); a power-on boot behaves as production.
-- **The CELT encoder runs from RAM.** Its per-frame code and constants
-  (`DS5_OPUS_RAM_MEMBERS` in `CMakeLists.txt`) are renamed into the SDK's
-  `.tcm_code.*` sections after the Opus library is built
-  (`opus_to_ram.cmake`), so the linker places them in RAM with the
-  `PORT_FAST_FUNC` code. From XIP flash one encode took 2.3 M cycles for 0.55 M
-  instructions. The mode tables, SILK, the analysis and the decoder stay in
-  flash.
+- **The Opus frame path runs from RAM.** The CELT encoder's per-frame code
+  and constants, the static mode tables, `opus_encode_float`'s own frame code
+  and the mic decoder (`DS5_OPUS_RAM_MEMBERS` in `CMakeLists.txt`, about
+  109 KB of RAM code in all) are renamed into the SDK's `.tcm_code.*` sections
+  after the Opus library is built (`opus_to_ram.cmake`), so the linker places
+  them in RAM with the `PORT_FAST_FUNC` code. From XIP flash one encode took
+  2.3 M cycles for 0.55 M instructions (variant R); with only the encoder's
+  own objects in RAM, 1.6 M (variant T), still short of the 93.75 a second
+  the speaker needs. SILK and the analysis stay in flash (CELT-only,
+  complexity 0, never reach them). The debug build's log ring is 32 KB to
+  leave the heap room.
+- **An empty isochronous IN packet is completed by the driver.** TinyUSB's
+  audio driver arms a zero-length transfer on the mic endpoint when the stream
+  opens and moves on to samples only once it completes. Sent with the
+  controller's zero-length request, it never completed (variant T: armed 3
+  times, done 0 times, the request still pending at the next open), so the mic
+  endpoint never carried a sample. `dcd_bl616.c` now completes it itself one
+  frame later and never leaves the request set on an isochronous endpoint.
 - **The speaker FIFO is drained every pass.** The shared `audio_loop()` takes
   one 1 ms USB packet per call, which assumes a main loop of 1000+ passes a
   second. Here, while the worker encodes, the main loop gets about one pass per

@@ -57,6 +57,9 @@ extern "C" void __wrap__Z10audio_loopv(void);
 extern "C" void PORT_FAST_FUNC(__wrap__Z10audio_loopv)(void) {
 #if DS5_BL616_DIAG_LOG
     diag_set_where(DIAG_WHERE_AUDIO_LOOP);
+    // Variant W: the cycles audio_loop() costs the main task, for the [w] line.
+    diag_stage_audio_loop(1);
+    const uint32_t stage_begin = diag_stage_begin();
 #endif
     int calls = 1;
     __real__Z10audio_loopv();
@@ -65,6 +68,8 @@ extern "C" void PORT_FAST_FUNC(__wrap__Z10audio_loopv)(void) {
         ++calls;
     }
 #if DS5_BL616_DIAG_LOG
+    diag_stage_end(DIAG_STAGE_AUDIO_LOOP, stage_begin);
+    diag_stage_audio_loop(0);
     diag_audio_note_pump(static_cast<uint32_t>(calls));
     diag_set_where(DIAG_WHERE_AUDIO_LOOP | DIAG_WHERE_RETURNED);
 #endif

@@ -42,6 +42,13 @@ public:
             ok = xQueueSend(q_, src, 0) == pdTRUE;
         }
         if (ok && worker_reads_) bl616_worker_work_added();
+#if DS5_BL616_DIAG_LOG
+        if (ok) {
+            ++diag_adds_;
+        } else {
+            ++diag_add_fails_;
+        }
+#endif
         return ok;
     }
 
@@ -61,7 +68,13 @@ public:
             if (uxQueueMessagesWaiting(q_) == 0) return false;
             bl616_worker_before_item();
         }
+#if DS5_BL616_DIAG_LOG
+        const bool got = xQueueReceive(q_, dest, 0) == pdTRUE;
+        if (got && dst == nullptr) ++diag_discards_;
+        return got;
+#else
         return xQueueReceive(q_, dest, 0) == pdTRUE;
+#endif
     }
 
     size_t level() {
@@ -73,10 +86,25 @@ public:
     bool is_full() { return uxQueueSpacesAvailable(q_) == 0; }
     bool is_empty() { return level() == 0; }
 
+#if DS5_BL616_DIAG_LOG
+    // Debug build (variant W): what happened to this queue since boot, for the
+    // [w] line. A producer that finds the queue full discards the oldest item
+    // (try_remove(nullptr)) and adds the new one: each discard is one item
+    // lost. Each counter has one writer task; the monitor only reads.
+    uint32_t diag_adds() const { return diag_adds_; }
+    uint32_t diag_add_fails() const { return diag_add_fails_; }
+    uint32_t diag_discards() const { return diag_discards_; }
+#endif
+
 private:
     QueueHandle_t q_ = nullptr;
     void *scratch_ = nullptr;
     volatile bool worker_reads_ = false;
+#if DS5_BL616_DIAG_LOG
+    volatile uint32_t diag_adds_ = 0;
+    volatile uint32_t diag_add_fails_ = 0;
+    volatile uint32_t diag_discards_ = 0;
+#endif
 };
 
 } // namespace port

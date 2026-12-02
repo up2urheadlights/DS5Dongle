@@ -91,9 +91,21 @@ struct diag_counters diag_cnt;
 /* ------------------------------------------------------------ persistence */
 
 /* Variant U: 32 KB (was 64 KB), to give the heap the room the Opus code moved
- * into RAM takes (CMakeLists.txt). The capture reads the ring continuously;
- * 32 KB is still about 12 s of streaming log. */
-#define DIAG_RING_SIZE  32768U /* power of two */
+ * into RAM takes (CMakeLists.txt). Variant W: 8 KB, for the code W moves to
+ * RAM. W prints about 2 KB a second while a stream is open (V printed about
+ * 3 KB a second and the capture kept up), so 8 KB is about 4 s: the capture
+ * has to be running while what matters happens. The previous boot's tail is
+ * still copied aside at boot (g_prev_copy), now at most these 8 KB. */
+#define DIAG_RING_SIZE  8192U /* power of two */
+/* Variant W: the debug build's large buffers that need not survive a reset go
+ * to the 32 KB of "wifi" RAM below the Bluetooth controller's exchange memory
+ * (0x23028000; the SDK's linker script collects .wifi_ram* there, start_load()
+ * zeroes it, and the SDK registers the rest as a second heap that this
+ * firmware never allocates from). That leaves the main RAM's heap to the code
+ * W moves there. The address is a non-cacheable one: fine for a stack and
+ * buffers the monitor task touches a few times a second, not for the ring's
+ * neighbours that every context switch reads. */
+#define DIAG_WRAM __attribute__((section(".wifi_ram.ds5_diag")))
 #define DIAG_RING_MASK  (DIAG_RING_SIZE - 1U)
 #define DIAG_MAGIC      0x44474C35U /* "DGL5": the crumb layout changed in variant T */
 #define BOOT2_RAM_TOUCHED 0x62FE8800U /* see the file comment */
@@ -153,8 +165,8 @@ static uint32_t g_tail; /* next byte the host reads */
  * this boot. The reader serves, in order: whatever is still intact of the
  * previous boot before the copy (phase 0), the copy (phase 1), this boot
  * (phase 2). */
-#define DIAG_PREV_COPY_SIZE 16384U
-static uint8_t g_prev_copy[DIAG_PREV_COPY_SIZE];
+#define DIAG_PREV_COPY_SIZE 8192U
+static uint8_t g_prev_copy[DIAG_PREV_COPY_SIZE] DIAG_WRAM;
 static uint32_t g_prev_copy_len;
 static uint32_t g_prev_copy_pos;
 static uint32_t g_boot_head;     /* ring position where this boot's first line starts */
@@ -443,7 +455,7 @@ void diag_logf(const char *fmt, ...)
  * so ONLY the monitor task may call this (it is the only caller). */
 void diag_logf_mon(const char *fmt, ...)
 {
-    static char buf[1024];
+    static char buf[1024] DIAG_WRAM;
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -893,6 +905,8 @@ static void __attribute__((noreturn)) stall_reset(uint32_t reason, const char *w
 static struct bflb_device_s *g_hwtimer;
 static struct bflb_device_s *g_probe_1k;
 
+static void hwtimer_isr_body(volatile struct diag_persist *p);
+
 static void hwtimer_isr(int irq, void *arg)
 {
     (void)irq;
@@ -900,6 +914,10 @@ static void hwtimer_isr(int irq, void *arg)
     if (bflb_timer_get_compint_status(g_hwtimer, TIMER_COMP_ID_0)) {
         bflb_timer_compint_clear(g_hwtimer, TIMER_COMP_ID_0);
     }
+    /* Variant W: what this handler costs, for the [w] line (the handler runs
+     * on the interrupted task's time). */
+    uint32_t cyc0;
+    __asm__ volatile("csrr %0, mcycle" : "=r"(cyc0));
     {
         uint32_t pc;
         __asm__ volatile("csrr %0, mepc" : "=r"(pc));
@@ -909,6 +927,15 @@ static void hwtimer_isr(int irq, void *arg)
     if (p == NULL) {
         return;
     }
+    hwtimer_isr_body(p);
+    uint32_t cyc1;
+    __asm__ volatile("csrr %0, mcycle" : "=r"(cyc1));
+    diag_cnt.sampler_cycles += cyc1 - cyc0;
+    ++diag_cnt.sampler_runs;
+}
+
+static void hwtimer_isr_body(volatile struct diag_persist *p)
+{
     const uint32_t now = now_ms();
     p->crumbs.hwtimer_ms = now;
     p->crumbs.wdt_cnt = diag_wdt_counter();
@@ -1029,7 +1056,7 @@ static void print_wdt_lines(uint32_t now)
 #define DIAG_STALL_MS         500U
 #define DIAG_MAX_TASKS        20U
 
-static StackType_t diag_task_stack[DIAG_TASK_STACK_WORDS];
+static StackType_t diag_task_stack[DIAG_TASK_STACK_WORDS] DIAG_WRAM;
 static StaticTask_t diag_task_tcb;
 static TaskStatus_t g_task_status[DIAG_MAX_TASKS];
 
@@ -1059,7 +1086,7 @@ struct usb_snapshot {
     uint16_t set_report[256], out_report[256];
 };
 
-static struct usb_snapshot g_usb_last;
+static struct usb_snapshot g_usb_last DIAG_WRAM;
 static struct {
     uint32_t acl_in, evt_in, acl_out, acl_out_bytes, cmd_out, send_fail, drops, evt_unlogged, passes;
     uint32_t cont, nocp_e, nocp_p;
@@ -1247,6 +1274,21 @@ static void print_audio_line(uint32_t now)
     } else {
         snprintf(lens, sizeof(lens), "len %lu..%lu", (unsigned long)lmin, (unsigned long)lmax);
     }
+    /* Variant W: the [aud] pair every 5th second only. The log leaves over USB
+     * at about 2 KB a second; what is printed every second is the [w],
+     * [aud-wrk] and [cpu] lines of diag_audio.cpp. */
+    static uint32_t aud_n;
+    if ((aud_n++ % 5U) != 0U) {
+        (void)d1;
+        (void)a1;
+        (void)d2;
+        (void)a2;
+        (void)sh;
+        (void)zr;
+        (void)lens;
+        bl616_diag_audio_lines(now);
+        return;
+    }
     char aud[320];
     bl616_diag_audio_state(aud, sizeof(aud));
     /* Variant Q: two lines. P printed them as one, which passed diag_logf's
@@ -1332,20 +1374,6 @@ static void diag_task(void *arg)
             }
         }
         print_audio_line(now);
-        {
-            /* Variant T: [sched], every second while a stream is open or was
-             * changed in the last 5 s, else every 5 s. */
-            static uint32_t next_sched = 0;
-            const uint32_t alt_ms = diag_cnt.stream_alt_ms;
-            const int streaming = diag_cnt.stream_alt[1] != 0U || diag_cnt.stream_alt[2] != 0U ||
-                                  (alt_ms != 0U && (uint32_t)(now - alt_ms) < 5000U);
-            if (next_sched == 0U || (int32_t)(now - next_sched) >= 0 ||
-                (streaming && (int32_t)(next_sched - now) > 1000)) {
-                bl616_diag_sched_line(now, streaming);
-                next_sched = now + (streaming ? 1000U : DIAG_COUNTER_MS);
-            }
-        }
-
         if ((int32_t)(now - next_counters) >= 0) {
             next_counters += DIAG_COUNTER_MS;
             diag_logf("[diag] heartbeat uptime_ms=%lu heap_free=%u logged=%lu\r\n", (unsigned long)now,
@@ -1359,16 +1387,31 @@ static void diag_task(void *arg)
         if ((int32_t)(now - next_health) >= 0) {
             next_health += DIAG_HEALTH_MS;
             print_task_health(now);
-            /* Variant V: every other health line (60 s), the control-request
-             * record and the configuration descriptor as served, whole, so a
-             * capture that starts late still sees how the host set up audio. */
-            static uint32_t health_n;
-            if ((health_n++ & 1U) == 0U) {
-                bl616_dcd_usbrec_print(now);
-                bl616_diag_cfg_dump(now);
+        }
+    }
+}
+
+/* Variant W: the "wifi" RAM holds the monitor's stack (DIAG_WRAM). That it is
+ * ordinary RAM here is read from the SDK's linker script and board.c, not
+ * measured on this board, so it is tested before the stack depends on it:
+ * words written and read back at both ends of the stack and in the middle,
+ * through volatile pointers. Returns nonzero when every word read back. */
+static int wram_usable(void)
+{
+    volatile StackType_t *const st = (volatile StackType_t *)diag_task_stack;
+    const uint32_t at[] = {0U, DIAG_TASK_STACK_WORDS / 2U, DIAG_TASK_STACK_WORDS - 1U};
+    int ok = 1;
+    for (uint32_t pass = 0; pass < 2U; pass++) {
+        for (uint32_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+            st[at[i]] = (StackType_t)((pass ? 0x5AA5C33CU : 0xA55A3CC3U) ^ (at[i] * 0x9E3779B1U));
+        }
+        for (uint32_t i = 0; i < sizeof(at) / sizeof(at[0]); i++) {
+            if (st[at[i]] != (StackType_t)((pass ? 0x5AA5C33CU : 0xA55A3CC3U) ^ (at[i] * 0x9E3779B1U))) {
+                ok = 0;
             }
         }
     }
+    return ok;
 }
 
 void diag_log_start_heartbeat(unsigned long priority)
@@ -1377,8 +1420,20 @@ void diag_log_start_heartbeat(unsigned long priority)
     diag_cnt.bt_acl_free_min = -1;
     diag_cnt.usb_iso_out_min = 0xFFFFFFFFU;
     timers_init();
-    if (xTaskCreateStatic(diag_task, "diag_mon", DIAG_TASK_STACK_WORDS, NULL, (UBaseType_t)priority,
-                          diag_task_stack, &diag_task_tcb) == NULL) {
+    StackType_t *stack = diag_task_stack;
+    if (wram_usable()) {
+        diag_logf("[diag] wifi RAM at 0x%08lx read back what was written: the monitor's stack, the previous-boot copy"
+                  " and the [prof] counters are there\r\n", (unsigned long)(uintptr_t)diag_task_stack);
+    } else {
+        /* The monitor can still run, on a stack from the heap; what else was
+         * placed there cannot be trusted. */
+        stack = (StackType_t *)pvPortMalloc(DIAG_TASK_STACK_WORDS * sizeof(StackType_t));
+        diag_logf("[diag] wifi RAM at 0x%08lx did NOT read back what was written: monitor stack from the heap (%s);"
+                  " the [prof] lines and the previous-boot copy of this boot are NOT valid\r\n",
+                  (unsigned long)(uintptr_t)diag_task_stack, stack != NULL ? "ok" : "FAILED");
+    }
+    if (stack == NULL || xTaskCreateStatic(diag_task, "diag_mon", DIAG_TASK_STACK_WORDS, NULL, (UBaseType_t)priority,
+                                           stack, &diag_task_tcb) == NULL) {
         diag_logf("[diag] monitor task create FAILED\r\n");
     }
 }

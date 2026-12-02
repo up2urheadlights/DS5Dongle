@@ -13,8 +13,14 @@
 //   reports -> Bluetooth            bt_write (calls from audio.cpp and main.cpp;
 //                                   bt.cpp's own calls are not wrapped)
 //
-// The queues themselves (port::Queue, inline) cannot be wrapped; what entered
-// and left each is computed from the stage counts above, and labelled computed.
+// The queues themselves (port::Queue, inline) cannot be wrapped. Variant W: in
+// the debug build each queue counts what was added, what could not be added
+// and what was discarded from its head (src/port/bl616/port_queue_impl.h), so
+// the block counts in the [w] line are counted, not computed.
+//
+// Variant W, the [w] line, once a second while a stream is open: speaker
+// blocks needed / encoded / dropped, and where the core's cycles went, per
+// stage, in thousands of cycles per 10.67 ms block (see "the [w] line" below).
 //
 // CPU per task: FreeRTOS's trace hooks (FreeRTOSConfig.h, DS5_BL616_TASK_CPU)
 // call diag_task_switch_out/in on every context switch, which add the time,
@@ -25,6 +31,8 @@
 // the CPU time of one Opus encode excludes the time other tasks ran during it,
 // which wall-clock time does not: the main loop and the worker time-slice at
 // the 1 ms tick.
+
+#include <math.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +49,7 @@ extern "C" {
 #include "bflb_mtimer.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "queue.h"
 #include "mm.h"
 #include "diag_log.h"
 
@@ -267,22 +276,21 @@ extern "C" void diag_task_switch_in(void *tcb) {
         }
         if (slot.tcb == nullptr && free_slot == nullptr) free_slot = &slot;
     }
-    const char *name = pcTaskGetName(static_cast<TaskHandle_t>(tcb));
     if (s == nullptr) {
         if (free_slot == nullptr) {
             ++g_slots_full;
             g_cur = nullptr;
             return;
         }
+        // First switch into this task. (Variant W: the name is read here only.
+        // Until V every switch read and compared it, to notice a TCB address
+        // reused by a new task -- two calls into flash 2,000 times a second --
+        // and this firmware creates its tasks once and deletes none.)
+        const char *name = pcTaskGetName(static_cast<TaskHandle_t>(tcb));
         s = free_slot;
         s->tcb = tcb;
         strncpy(s->name, name, sizeof(s->name) - 1);
         s->name[sizeof(s->name) - 1] = '\0';
-    } else if (strncmp(s->name, name, sizeof(s->name) - 1) != 0) {
-        // A TCB address reused by a new task: start its counts over.
-        strncpy(s->name, name, sizeof(s->name) - 1);
-        s->name[sizeof(s->name) - 1] = '\0';
-        for (auto &c : s->c) c = 0;
     }
     g_cur = s;
     read_all(g_in);
@@ -301,7 +309,7 @@ extern "C" void diag_task_switch_in(void *tcb) {
 
 namespace {
 constexpr uint32_t kFlashBase = 0xA0000000u, kFlashSpan = 0x120000u; // XIP image (about 1.1 MB)
-constexpr uint32_t kRamBase = 0x62FC0000u, kRamSpan = 0x20000u;      // RAM code (the itcm section)
+constexpr uint32_t kRamBase = 0x62FC0000u, kRamSpan = 0x30000u;      // RAM code (the itcm section; W: 192 KB)
 constexpr uint32_t kRomBase = 0x90000000u, kRomSpan = 0x20000u;      // mask ROM (ROM API functions)
 constexpr uint32_t kBlockShift = 10;                                 // 1 KB blocks
 constexpr uint32_t kFlashBlocks = kFlashSpan >> kBlockShift;
@@ -309,7 +317,9 @@ constexpr uint32_t kRamBlocks = kRamSpan >> kBlockShift;
 constexpr uint32_t kRomBlocks = kRomSpan >> kBlockShift;
 constexpr uint32_t kBlocks = kFlashBlocks + kRamBlocks + kRomBlocks;
 enum { P_FLASH, P_RAM, P_ROM, P_OTHER, P_N };
-uint16_t g_prof[kBlocks];
+// Variant W: in the "wifi" RAM with the debug build's other large buffers
+// (diag_log.c, DIAG_WRAM); one counter is touched per sample.
+uint16_t g_prof[kBlocks] __attribute__((section(".wifi_ram.ds5_prof")));
 uint32_t g_prof_task[kSlots + 1][P_N]; // per CPU slot; the last: no task (inside the scheduler)
 uint32_t g_prof_other;                 // samples outside all three ranges
 uint32_t g_prof_total;
@@ -380,7 +390,7 @@ extern "C" void bl616_diag_prof_line(uint32_t now_ms, int streaming) {
     uint32_t kind_sum[P_N] = {};
     for (int s = 0; s <= kSlots; s++)
         for (int k = 0; k < P_N; k++) kind_sum[k] += task[s][k];
-    static char buf[1000];
+    static char buf[1000] __attribute__((section(".wifi_ram.ds5_prof")));
     const uint32_t t = total ? total : 1u;
     int n = snprintf(buf, sizeof(buf),
                      "[prof] t=%lu last 5 s%s: %lu samples | flash %lu%% RAM code %lu%% ROM %lu%% other %lu%%"
@@ -404,6 +414,48 @@ extern "C" void bl616_diag_prof_line(uint32_t now_ms, int streaming) {
     }
     diag_logf_mon("%s\r\n", buf);
 }
+
+// ------------------------------------------ variant W: cycles per stage
+//
+// A stage's cost is the cycles its task ran between the two marks: the task's
+// own count (the per-task mcycle totals the context-switch hooks keep), so
+// time another task took the core in between is not in it. Interrupt handlers
+// run on the interrupted task's time and so are.
+
+namespace {
+struct Stage {
+    uint64_t cyc;
+    uint32_t n;
+};
+Stage g_stage[DIAG_STAGE_COUNT];
+volatile uint32_t g_in_audio_loop; // main task: inside audio_loop() (audio_pump_bl616.cpp)
+
+inline uint32_t rd_mcycle() {
+    uint32_t v;
+    __asm__ volatile("csrr %0, mcycle" : "=r"(v));
+    return v;
+}
+} // namespace
+
+// The calling task's own cycles so far (low 32 bits: only differences are used).
+extern "C" uint32_t diag_stage_begin(void) {
+    const uintptr_t f = bflb_irq_save();
+    uint32_t v = 0;
+    if (g_cur != nullptr) v = static_cast<uint32_t>(g_cur->c[C_CYC]) + (rd_mcycle() - g_in[C_CYC]);
+    bflb_irq_restore(f);
+    return v;
+}
+
+extern "C" void diag_stage_end(uint32_t stage, uint32_t begin) {
+    const uint32_t d = diag_stage_begin() - begin;
+    if (stage >= DIAG_STAGE_COUNT) return;
+    const uintptr_t f = bflb_irq_save();
+    g_stage[stage].cyc += d;
+    ++g_stage[stage].n;
+    bflb_irq_restore(f);
+}
+
+extern "C" void diag_stage_audio_loop(int inside) { g_in_audio_loop = inside ? 1u : 0u; }
 
 // --------------------------------------------------------- the wrappers
 
@@ -445,7 +497,9 @@ extern "C" uint16_t __real_tud_audio_n_read(uint8_t func_id, void *buffer, uint1
 extern "C" uint16_t __wrap_tud_audio_n_read(uint8_t func_id, void *buffer, uint16_t bufsize) {
     tu_fifo_t *ff = tud_audio_get_ep_out_ff();
     const uint32_t level = ff != nullptr ? tu_fifo_count(ff) : 0u;
+    const uint32_t c0 = diag_stage_begin();
     const uint16_t got = __real_tud_audio_n_read(func_id, buffer, bufsize);
+    diag_stage_end(DIAG_STAGE_USB_READ, c0);
     locked([&] {
         ++g_st.rd_calls;
         g_st.rd_bytes += got;
@@ -464,54 +518,18 @@ extern "C" uint16_t __wrap_tud_audio_n_read(uint8_t func_id, void *buffer, uint1
 extern "C" int __real__Z24speaker_resample_processR16SpeakerResamplerPf(SpeakerResampler &r, float *out);
 extern "C" int __wrap__Z24speaker_resample_processR16SpeakerResamplerPf(SpeakerResampler &r, float *out) {
     const uint32_t t0 = now_us32();
+    const uint32_t c0 = diag_stage_begin();
     const int n = __real__Z24speaker_resample_processR16SpeakerResamplerPf(r, out);
+    diag_stage_end(DIAG_STAGE_RESAMPLE, c0);
     const uint32_t dt = now_us32() - t0;
     locked([&] { g_st.rs_wall.add(dt); });
     return n;
 }
 
-// Variant V: a drop injector, to settle whether the static IS the dropped
-// blocks. T and U measured 8-14 of the 93.75 speaker blocks a second never
-// encoded whenever the music was busy, and he heard static; with light
-// content, no drops. That is a correlation. Here the firmware drops blocks
-// itself, at a rate like the natural one, on a fixed schedule, so a steady
-// test tone (light content: no natural drops) is heard with and without them:
-// while the speaker stream is open, 20 s ON / 20 s OFF by uptime (ON when
-// uptime / 20 s is odd), and during ON every 9th encode is skipped (about
-// 10.4 blocks a second). A skipped encode returns an error, so speaker_proc()
-// queues nothing for that block: the same hole a natural drop leaves (the
-// block never reaches the encoder; the 0x39 report waits for the next two).
-// Each phase change is an [inject] line; [aud-q] counts them per second.
-namespace {
-constexpr uint32_t kInjectPhaseMs = 20000;
-constexpr uint32_t kInjectEvery = 9;
-uint32_t g_inj_calls, g_inj_skipped, g_inj_skipped_last, g_inj_phase_skipped;
-int g_inj_phase = -1; // -1 not yet decided, 0 OFF, 1 ON
-} // namespace
-
 extern "C" opus_int32 __real_opus_encode_float(OpusEncoder *st, const float *pcm, int frame_size,
                                                unsigned char *data, opus_int32 max_data_bytes);
 extern "C" opus_int32 __wrap_opus_encode_float(OpusEncoder *st, const float *pcm, int frame_size,
                                                unsigned char *data, opus_int32 max_data_bytes) {
-    {
-        const uint32_t now_ms = static_cast<uint32_t>(bflb_mtimer_get_time_ms());
-        const int on = (diag_cnt.stream_alt[1] != 0 && ((now_ms / kInjectPhaseMs) & 1u) != 0) ? 1 : 0;
-        if (on != g_inj_phase) {
-            diag_logf("[inject] t=%lu %s: %s (the phase before skipped %lu encodes)\r\n", (unsigned long) now_ms,
-                      on ? "ON" : "OFF",
-                      on ? "skipping 1 encode in 9 (about 10.4 blocks a second) until the next 20 s mark"
-                         : "the injector skips nothing until the next 20 s mark",
-                      (unsigned long) g_inj_phase_skipped);
-            g_inj_phase = on;
-            g_inj_phase_skipped = 0;
-            g_inj_calls = 0;
-        }
-        if (on && ++g_inj_calls % kInjectEvery == 0) {
-            ++g_inj_skipped;
-            ++g_inj_phase_skipped;
-            return OPUS_INTERNAL_ERROR;
-        }
-    }
     CpuNow c0{}, c1{};
     const bool have0 = self_now(&c0);
     const uint32_t t0 = now_us32();
@@ -523,6 +541,8 @@ extern "C" opus_int32 __wrap_opus_encode_float(OpusEncoder *st, const float *pcm
         if (have0 && have1) {
             g_st.enc_cpu.add(static_cast<uint32_t>(c1.c[C_US] - c0.c[C_US]));
             for (int i = 0; i < C_N; i++) g_st.enc_c[i] += c1.c[i] - c0.c[i];
+            g_stage[DIAG_STAGE_ENCODE].cyc += c1.c[C_CYC] - c0.c[C_CYC];
+            ++g_stage[DIAG_STAGE_ENCODE].n;
         }
         if (len <= 0) {
             ++g_st.enc_fail;
@@ -547,22 +567,6 @@ extern "C" int __wrap_opus_decode(OpusDecoder *st, const unsigned char *data, op
         if (n <= 0) ++g_st.dec_fail;
     });
     return n;
-}
-
-// Variant U: every mic packet the pad sends (main.cpp's input-report handler
-// calls mic_add_queue with the Opus payload), counted whether or not the mic
-// stream is open (mic_add_queue drops it when it is not).
-extern "C" void __real__Z13mic_add_queuePht(uint8_t *data, uint16_t len);
-extern "C" void __wrap__Z13mic_add_queuePht(uint8_t *data, uint16_t len) {
-    const bool open = audio_mic_active();
-    locked([&] {
-        ++g_st.mic_pkts;
-        if (open) ++g_st.mic_pkts_open;
-        g_st.mic_bytes += len;
-        g_st.mic_len = len;
-        if (data != nullptr && len > 0) g_st.mic_toc = data[0];
-    });
-    __real__Z13mic_add_queuePht(data, len);
 }
 
 extern "C" void __real__Z8bt_writePKht(const uint8_t *data, uint16_t len);
@@ -607,7 +611,12 @@ extern "C" void __wrap__Z8bt_writePKht(const uint8_t *data, uint16_t len) {
             }
         });
     }
+    // Reports sent from inside audio_loop() are the audio ones (0x39/0x36/
+    // 0x32); the rest are the host's output reports (main.cpp).
+    const uint32_t stage = g_in_audio_loop ? DIAG_STAGE_BT_SEND_AUDIO : DIAG_STAGE_BT_SEND_OTHER;
+    const uint32_t c0 = diag_stage_begin();
     __real__Z8bt_writePKht(data, len);
+    diag_stage_end(stage, c0);
 }
 
 
@@ -618,10 +627,9 @@ struct CpuLast {
     void *tcb;
     uint64_t c[C_N];
 };
-CpuLast g_cpu_last[kSlots];
+CpuLast g_cpu_last[kSlots] __attribute__((section(".wifi_ram.ds5_prof"))); // monitor task only
 uint32_t g_cpu_last_switches;
 uint32_t g_rep_last_us;
-size_t g_lvl_pcm_last, g_lvl_opus_last, g_lvl_hap_last;
 
 uint32_t avg(const MinMax &now, const MinMax &last) {
     const uint32_t n = now.n - last.n;
@@ -654,6 +662,30 @@ const char *per_kinstr(char *buf, size_t cap, uint64_t miss, uint64_t acc, uint6
 }
 } // namespace
 
+// Variant W: functions whose placement the [w-ram] line reads back. Only their
+// addresses are taken, so each is declared as a byte array under the function's
+// link name: no prototype to agree with, and nothing can call through it.
+extern "C" {
+extern const char w_trap_handler[] __asm__("freertos_risc_v_trap_handler"); // FreeRTOS portASM.S
+extern const char w_switch_context[] __asm__("vTaskSwitchContext");         // tasks.c
+extern const char w_queue_receive[] __asm__("xQueueReceive");               // queue.c
+extern const char w_interrupt_entry[] __asm__("interrupt_entry");           // the SDK's interrupt dispatch
+extern const char w_dcd_int_handler[] __asm__("dcd_int_handler");           // dcd_bl616.c
+extern const char w_tud_task_ext[] __asm__("tud_task_ext");                 // TinyUSB usbd.c
+extern const char w_fifo_read[] __asm__("tu_fifo_read_n_access_mode");      // TinyUSB tusb_fifo.c
+extern const char w_memcpy[] __asm__("__wrap_memcpy");                      // src/ram_mem.c under --wrap
+extern const char w_memset[] __asm__("__wrap_memset");
+extern const char w_ke_malloc[] __asm__("btble_ke_malloc");                 // controller kernel (copied library)
+extern const char w_ke_msg_send[] __asm__("btble_ke_msg_send");
+extern const char w_l2cap_send[] __asm__("l2cap_send");                     // BTstack
+extern const char w_hci_send_acl[] __asm__("hci_send_acl_packet_buffer");
+extern const char w_cosf[] __asm__("cosf");                                 // libm (copied members)
+extern const char w_floorf[] __asm__("floorf");
+extern const char w_haptics_out[] __asm__("__wrap__ZN13WDL_Resampler11ResampleOutEPfiii");
+extern const char w_audio_loop[] __asm__("_Z10audio_loopv");                // src/audio.cpp
+int bl616_haptics_decimator_state(void);                                    // haptics_decimate_bl616.cpp
+}
+
 namespace {
 // "RAM", "flash" or "?": which memory an address is in, as linked.
 const char *where(const void *p) {
@@ -663,9 +695,9 @@ const char *where(const void *p) {
     return "?";
 }
 
-// Once per stream: what variant S changed, read back from the running image
-// and the scheduler rather than restated from the source.
-void print_variant_s_line(uint32_t now_ms) {
+// Once per stream: what variants S, U and W placed in RAM, read back from the
+// running image and the scheduler rather than restated from the source.
+void print_placement_lines(uint32_t now_ms) {
     TaskHandle_t w = xTaskGetHandle("audio_worker");
     TaskHandle_t m = xTaskGetHandle("ds5_main");
     tu_fifo_t *ff = tud_audio_get_ep_out_ff();
@@ -692,113 +724,139 @@ void print_variant_s_line(uint32_t now_ms) {
                   w != nullptr ? (unsigned long) uxTaskPriorityGet(w) : 0ul,
                   m != nullptr ? (unsigned long) uxTaskPriorityGet(m) : 0ul,
                   ff != nullptr ? (unsigned) tu_fifo_depth(ff) : 0u, (unsigned long) kfree_size(0));
+    diag_logf_mon("[w-ram] t=%lu variant W, RAM expected for all: trap handler %s, vTaskSwitchContext %s,"
+                  " xQueueReceive %s, interrupt_entry %s, dcd_int_handler %s, tud_task_ext %s, tu_fifo read %s,"
+                  " memcpy %s, memset %s, btble_ke_malloc %s, btble_ke_msg_send %s, l2cap_send %s,"
+                  " hci_send_acl_packet_buffer %s, cosf %s, floorf %s, haptics decimator %s, audio_loop %s"
+                  " | RAM code section %lu B\r\n",
+                  (unsigned long) now_ms, where(w_trap_handler), where(w_switch_context), where(w_queue_receive),
+                  where(w_interrupt_entry), where(w_dcd_int_handler), where(w_tud_task_ext), where(w_fifo_read),
+                  where(w_memcpy), where(w_memset), where(w_ke_malloc), where(w_ke_msg_send), where(w_l2cap_send),
+                  where(w_hci_send_acl), where(w_cosf), where(w_floorf), where(w_haptics_out), where(w_audio_loop),
+                  (unsigned long) (__itcm_end__ - __itcm_start__));
 }
-} // namespace
 
-// Variant T: what the worker/main-loop handoff did (src/port/bl616/
-// port_bl616.cpp, worker_sched_bl616.h), as counted there, since the last line.
-extern "C" void bl616_diag_sched_line(uint32_t now_ms, int streaming) {
-    static bl616_sched_stats last{};
-    static uint32_t last_us = 0;
-    bl616_sched_stats *g = bl616_sched_stats_get();
-    bl616_sched_stats s;
+// ------------------------------------------------------- the [w] line
+//
+// Once a second while a stream is open. Three parts.
+//
+// Blocks, counted by the queues themselves: "need" is every 512-frame block
+// audio_loop() handed to the pcm queue (93.75 a second at 48 kHz), "enc" the
+// blocks Opus encoded, "drop" the blocks that never reached the encoder
+// (discarded from the head of a full pcm queue, or not accepted by it).
+// need - enc - drop is what is still queued or being encoded. opus_lost: an
+// encoded block the 2-deep Opus queue had no room for.
+//
+// Cycles per block: each figure is the cycles spent in that stage during the
+// interval, divided by the blocks the interval is worth at 93.75 a second
+// (thousands of cycles). The stages are the whole core, so they sum to the
+// budget: mcycle's rate times 10.67 ms.
+//   main  usb_read    tud_audio_read()
+//         hap_pcm     the rest of audio_loop(): haptics, float conversion, the
+//                     pcm block copy and queue, building the audio report
+//         bt_audio    bt_write() of the audio reports
+//         bt_other    bt_write() of the host's output reports
+//         other       the rest of the main loop: USB and Bluetooth stacks,
+//                     input reports, and the passes with nothing to do
+//   wrk   resample, encode, other (queue receive and send, block copies)
+//   btc   the Bluetooth controller's task (with the interrupts that hit it)
+//   rest  every other task (monitor, timer service, idle)
+//   sched between tasks: the context switch and its two trace hooks
+// "main other" is where spare time shows up: the main loop polls, so it uses
+// whatever is left. Slack is read from main_passes (thousands a second when it
+// has time to spare, a few hundred when it does not) and from gap_max_us.
+//
+// hap_dec: what the haptics wrapper last did (haptics_decimate_bl616.cpp):
+// 1 = the whole-number decimator answered, 2 = it passed the call on to WDL,
+// 0 = not called yet.
+//
+// What measuring costs: "sampler" is the timer 0 handler (1003 runs a second),
+// its cycles are inside whichever task it interrupted; "sched" above includes
+// the trace hooks. Neither exists in the production image.
+struct WLast {
+    uint64_t stage[DIAG_STAGE_COUNT];
+    uint32_t q_pcm_add, q_pcm_fail, q_pcm_disc, q_opus_add, q_opus_fail, q_hap_disc, q_hap_fail;
+    uint32_t enc_n, id39, ff_over_bytes, sampler_cyc, sampler_runs, mcycle;
+    uint32_t passes, handoff_waits, handoff_timeouts, idle_timeouts;
+    bool have;
+};
+WLast g_w_last;
+
+void print_w_line(uint32_t now_ms, uint32_t el_us, const Stats &s, uint64_t cyc_main, uint64_t cyc_worker,
+                  uint64_t cyc_btc, uint64_t cyc_rest) {
+    WLast n{};
     locked([&] {
-        s.main_passes = g->main_passes;
-        s.items = g->items;
-        s.idle_waits = g->idle_waits;
-        s.idle_woken_by_work = g->idle_woken_by_work;
-        s.idle_timeouts = g->idle_timeouts;
-        s.handoff_waits = g->handoff_waits;
-        s.handoff_timeouts = g->handoff_timeouts;
-        s.worker_state = g->worker_state;
-        s.main_gap_max_us = g->main_gap_max_us;
-        s.worker_run_max_us = g->worker_run_max_us;
+        for (uint32_t i = 0; i < DIAG_STAGE_COUNT; i++) n.stage[i] = g_stage[i].cyc;
+    });
+    n.q_pcm_add = audio_fifo.diag_adds();
+    n.q_pcm_fail = audio_fifo.diag_add_fails();
+    n.q_pcm_disc = audio_fifo.diag_discards();
+    n.q_opus_add = audio_spk_fifo.diag_adds();
+    n.q_opus_fail = audio_spk_fifo.diag_add_fails();
+    n.q_hap_disc = haptics_fifo.diag_discards();
+    n.q_hap_fail = haptics_fifo.diag_add_fails();
+    n.enc_n = s.enc_wall.n - s.enc_fail;
+    n.id39 = s.id39;
+    n.ff_over_bytes = s.ff_out_over_bytes;
+    n.sampler_cyc = diag_cnt.sampler_cycles;
+    n.sampler_runs = diag_cnt.sampler_runs;
+    n.mcycle = rd_mcycle();
+    bl616_sched_stats *g = bl616_sched_stats_get();
+    uint32_t gap_max = 0;
+    locked([&] {
+        n.passes = g->main_passes;
+        n.handoff_waits = g->handoff_waits;
+        n.handoff_timeouts = g->handoff_timeouts;
+        n.idle_timeouts = g->idle_timeouts;
+        gap_max = g->main_gap_max_us;
         g->main_gap_max_us = 0;
         g->worker_run_max_us = 0;
     });
-    const uint32_t now_us = now_us32();
-    const unsigned el_ms = last_us != 0 ? (now_us - last_us + 500u) / 1000u : 0u;
-    last_us = now_us;
-    static const char *const states[] = {"not started", "blocked (no work)", "blocked (waiting for a main pass)",
-                                         "running"};
-    diag_logf_mon("[sched] t=%lu in %u ms%s: main loop passes +%lu, longest gap between passes %lu us | worker:"
-                  " items +%lu, blocked with no work +%lu (woken by queued work +%lu, by the 10 ms timeout +%lu),"
-                  " blocked for a main pass between items +%lu (went on after 20 ms +%lu), longest run without"
-                  " blocking %lu us, now %s\r\n",
-                  (unsigned long) now_ms, el_ms, streaming ? " (stream open)" : "",
-                  (unsigned long) (s.main_passes - last.main_passes), (unsigned long) s.main_gap_max_us,
-                  (unsigned long) (s.items - last.items), (unsigned long) (s.idle_waits - last.idle_waits),
-                  (unsigned long) (s.idle_woken_by_work - last.idle_woken_by_work),
-                  (unsigned long) (s.idle_timeouts - last.idle_timeouts),
-                  (unsigned long) (s.handoff_waits - last.handoff_waits),
-                  (unsigned long) (s.handoff_timeouts - last.handoff_timeouts), (unsigned long) s.worker_run_max_us,
-                  s.worker_state < 4 ? states[s.worker_state] : "?");
-    last.main_passes = s.main_passes;
-    last.items = s.items;
-    last.idle_waits = s.idle_waits;
-    last.idle_woken_by_work = s.idle_woken_by_work;
-    last.idle_timeouts = s.idle_timeouts;
-    last.handoff_waits = s.handoff_waits;
-    last.handoff_timeouts = s.handoff_timeouts;
-}
+    n.have = true;
+    const WLast l = g_w_last;
+    g_w_last = n;
+    if (!l.have || el_us == 0 || el_us > 2000000u) return; // the first line of a stream has no interval
 
-namespace {
-// Variant U: the mic path end to end, once a second while the mic interface is
-// open or anything moved on it. T measured: itf 2 at alt 1 only for 7-9 ms at
-// a time (53385-53394, 122750-122757, 131061-131069), ep 0x82 armed 3 times,
-// len=0 each, completed 0 times. Expected while recording: about 1000 data
-// packets a second of 188-196 B, pad mic packets about 100 a second.
-uint32_t g_mic_last_in_bytes, g_mic_last_soft, g_mic_last_tx0, g_mic_last_done;
+    // Blocks this interval is worth: 93.75 a second, in thousandths.
+    const uint64_t blocks_m = static_cast<uint64_t>(el_us) * 9375u / 100000u; // blocks x 1000
+    auto per_block = [&](uint64_t cycles) -> unsigned long {
+        return blocks_m ? static_cast<unsigned long>(cycles / blocks_m) : 0ul; // (cyc * 1000 / blocks_m) / 1000
+    };
+    uint64_t st[DIAG_STAGE_COUNT];
+    for (uint32_t i = 0; i < DIAG_STAGE_COUNT; i++) st[i] = n.stage[i] - l.stage[i];
+    const uint64_t loop = st[DIAG_STAGE_AUDIO_LOOP];
+    const uint64_t in_loop = st[DIAG_STAGE_USB_READ] + st[DIAG_STAGE_BT_SEND_AUDIO];
+    const uint64_t hap_pcm = loop > in_loop ? loop - in_loop : 0;
+    const uint64_t main_known = loop + st[DIAG_STAGE_BT_SEND_OTHER];
+    const uint64_t main_other = cyc_main > main_known ? cyc_main - main_known : 0;
+    const uint64_t wrk_known = st[DIAG_STAGE_RESAMPLE] + st[DIAG_STAGE_ENCODE];
+    const uint64_t wrk_other = cyc_worker > wrk_known ? cyc_worker - wrk_known : 0;
+    const uint64_t elapsed = static_cast<uint32_t>(n.mcycle - l.mcycle);
+    const uint64_t tasks = cyc_main + cyc_worker + cyc_btc + cyc_rest;
+    const uint64_t sched = elapsed > tasks ? elapsed - tasks : 0;
 
-void print_mic_line(uint32_t now_ms, unsigned el_ms, const Stats &s, const Stats &l) {
-    uint32_t in_bytes = 0, inmps2 = 0, ise = 0, sfn = 0;
-    int zlp_waiting = 0;
-    bl616_dcd_diag_mic(&in_bytes, &inmps2, &ise, &sfn, &zlp_waiting);
-    uint32_t soft = 0, tx0 = 0;
-    bl616_dcd_iso_zlp_counts(&soft, &tx0);
-    const uint32_t done = diag_cnt.usb_done_in[2];
-    const uint32_t d_done = done - g_mic_last_done, d_soft = soft - g_mic_last_soft;
-    const uint32_t d_bytes = in_bytes - g_mic_last_in_bytes, d_tx0 = tx0 - g_mic_last_tx0;
-    const uint32_t d_pkts = s.mic_pkts - l.mic_pkts;
-    const uint8_t alt = diag_cnt.stream_alt[2];
-    g_mic_last_done = done;
-    g_mic_last_soft = soft;
-    g_mic_last_in_bytes = in_bytes;
-    g_mic_last_tx0 = tx0;
-    if (alt == 0 && d_done == 0 && d_pkts == 0 && ise == 0) return;
-
-    // RFC 6716 TOC byte: config (bits 7-3) 0-11 SILK, 12-15 hybrid, 16-31 CELT;
-    // bit 2 stereo; bits 1-0 frames per packet code.
-    const uint8_t toc = s.mic_toc;
-    const unsigned config = toc >> 3;
-    static const char *const celt_ms[4] = {"2.5", "5", "10", "20"};
-    char tocs[64];
-    if (s.mic_pkts == 0) {
-        snprintf(tocs, sizeof(tocs), "none yet");
-    } else if (config >= 16) {
-        snprintf(tocs, sizeof(tocs), "0x%02x = CELT %s ms, %s, code %u", toc, celt_ms[config & 3u],
-                 (toc & 4u) ? "stereo" : "mono", toc & 3u);
-    } else {
-        snprintf(tocs, sizeof(tocs), "0x%02x = %s config %u, %s, code %u", toc, config >= 12 ? "hybrid" : "SILK",
-                 config, (toc & 4u) ? "stereo" : "mono", toc & 3u);
-    }
-    tu_fifo_t *ff = tud_audio_get_ep_in_ff();
-    const uint32_t n_dec = s.dec_wall.n - l.dec_wall.n;
-    diag_logf_mon("[mic] t=%lu in %u ms: itf2 alt %u, host mic open %s | usb ep 0x82: data packets +%lu (+%lu B,"
-                  " exp ~1000 x 192 B/s), zero-length done by the driver +%lu, TX0BYTE irqs ignored +%lu, zero-length"
-                  " waiting %s; INMPS2 0x%08lx (bit 15 TX0BYTE %s), ISE 0x%08lx, frame %lu | usb mic fifo %u of %u B"
-                  " | pad mic packets +%lu (while open +%lu, +%lu B, last %u B, TOC %s) | queues mic %u/8,"
-                  " decoded %u/8 | decodes +%lu fail +%lu wall avg %lu max %lu us\r\n",
-                  (unsigned long) now_ms, el_ms, (unsigned) alt, audio_mic_active() ? "yes" : "no",
-                  (unsigned long) (d_done >= d_soft ? d_done - d_soft : 0u), (unsigned long) d_bytes,
-                  (unsigned long) d_soft, (unsigned long) d_tx0, zlp_waiting ? "yes" : "no", (unsigned long) inmps2,
-                  (inmps2 & (1u << 15)) ? "PENDING" : "clear", (unsigned long) ise, (unsigned long) sfn,
-                  ff != nullptr ? (unsigned) tu_fifo_count(ff) : 0u, ff != nullptr ? (unsigned) tu_fifo_depth(ff) : 0u,
-                  (unsigned long) d_pkts, (unsigned long) (s.mic_pkts_open - l.mic_pkts_open),
-                  (unsigned long) (s.mic_bytes - l.mic_bytes), (unsigned) s.mic_len, tocs,
-                  (unsigned) mic_fifo.level(), (unsigned) mic_decode_fifo.level(), (unsigned long) n_dec,
-                  (unsigned long) (s.dec_fail - l.dec_fail), (unsigned long) avg(s.dec_wall, l.dec_wall),
-                  (unsigned long) s.dec_wall.max);
+    const uint32_t need = (n.q_pcm_add - l.q_pcm_add) + (n.q_pcm_fail - l.q_pcm_fail);
+    const uint32_t drop = (n.q_pcm_disc - l.q_pcm_disc) + (n.q_pcm_fail - l.q_pcm_fail);
+    diag_logf_mon("[w] t=%lu ms=%lu need=%lu enc=%lu drop=%lu opus_lost=%lu hap_drop=%lu rep39=%lu usb_over_B=%lu"
+                  " | kcyc/block main: usb_read=%lu hap_pcm=%lu bt_audio=%lu bt_other=%lu other=%lu"
+                  " | wrk: resample=%lu encode=%lu other=%lu | btc=%lu rest=%lu sched=%lu | sum=%lu budget=%lu"
+                  " | main_passes=%lu gap_max_us=%lu wrk_waits=%lu wait_timeouts=%lu | mhz=%lu hap_dec=%d"
+                  " | measuring: sampler=%lu kcyc/block in %lu runs\r\n",
+                  (unsigned long) now_ms, (unsigned long) ((el_us + 500u) / 1000u), (unsigned long) need,
+                  (unsigned long) (n.enc_n - l.enc_n), (unsigned long) drop,
+                  (unsigned long) (n.q_opus_fail - l.q_opus_fail),
+                  (unsigned long) ((n.q_hap_disc - l.q_hap_disc) + (n.q_hap_fail - l.q_hap_fail)),
+                  (unsigned long) (n.id39 - l.id39), (unsigned long) (n.ff_over_bytes - l.ff_over_bytes),
+                  per_block(st[DIAG_STAGE_USB_READ]), per_block(hap_pcm), per_block(st[DIAG_STAGE_BT_SEND_AUDIO]),
+                  per_block(st[DIAG_STAGE_BT_SEND_OTHER]), per_block(main_other), per_block(st[DIAG_STAGE_RESAMPLE]),
+                  per_block(st[DIAG_STAGE_ENCODE]), per_block(wrk_other), per_block(cyc_btc), per_block(cyc_rest),
+                  per_block(sched), per_block(tasks + sched), per_block(elapsed),
+                  (unsigned long) (n.passes - l.passes), (unsigned long) gap_max,
+                  (unsigned long) (n.handoff_waits - l.handoff_waits),
+                  (unsigned long) ((n.handoff_timeouts - l.handoff_timeouts) + (n.idle_timeouts - l.idle_timeouts)),
+                  (unsigned long) (elapsed / el_us), bl616_haptics_decimator_state(),
+                  per_block(static_cast<uint32_t>(n.sampler_cyc - l.sampler_cyc)),
+                  (unsigned long) (n.sampler_runs - l.sampler_runs));
 }
 } // namespace
 
@@ -822,30 +880,13 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     const Stats &l = g_last;
     const uint32_t now_us = now_us32();
     const uint32_t el_us = g_rep_last_us != 0 ? now_us - g_rep_last_us : 0;
-    if (g_rep_last_us == 0 || el_us > 2000000u) print_variant_s_line(now_ms); // a stream (re)opened
+    if (g_rep_last_us == 0 || el_us > 2000000u) print_placement_lines(now_ms); // a stream (re)opened
     g_rep_last_us = now_us;
     const unsigned el_ms = (el_us + 500) / 1000;
 
-    tu_fifo_t *ff = tud_audio_get_ep_out_ff();
-    const unsigned depth = ff != nullptr ? tu_fifo_depth(ff) : 0u;
-    const uint32_t rd_bytes = s.rd_bytes - l.rd_bytes;
-    // Expected per second (src/audio.cpp, 48 kHz x 4 ch x 16 bit in):
-    // 384000 B read; pcm blocks of 512 frames 93.75; resample 93.75 (480 frames
-    // out each); Opus encodes 93.75 of 200 B; haptics elements 93.75 (32 frames
-    // at 3 kHz each); 0x39 reports 46.875 (2 haptics + 2 Opus frames each).
-    diag_logf_mon("[aud-usb] t=%lu in %u ms: fifo writes +%lu (+%lu B, exp 384000/s), OVERWRITTEN +%lu B in +%lu writes"
-                  " | reads +%lu (+%lu B), short +%lu, empty +%lu | level before read %lu..%lu of %u"
-                  " | pump: passes +%lu, audio_loop calls +%lu, max %lu/pass | mic fifo overwritten +%lu B\r\n",
-                  (unsigned long) now_ms, el_ms, (unsigned long) (s.ff_out_writes - l.ff_out_writes),
-                  (unsigned long) (s.ff_out_bytes - l.ff_out_bytes),
-                  (unsigned long) (s.ff_out_over_bytes - l.ff_out_over_bytes),
-                  (unsigned long) (s.ff_out_over_writes - l.ff_out_over_writes), (unsigned long) (s.rd_calls - l.rd_calls),
-                  (unsigned long) rd_bytes, (unsigned long) (s.rd_short - l.rd_short),
-                  (unsigned long) (s.rd_empty - l.rd_empty), (unsigned long) (s.lvl_seen ? s.lvl_min : 0),
-                  (unsigned long) (s.lvl_seen ? s.lvl_max : 0), depth, (unsigned long) (s.pump_passes - l.pump_passes),
-                  (unsigned long) (s.pump_calls - l.pump_calls), (unsigned long) s.pump_max,
-                  (unsigned long) (s.ff_in_over_bytes - l.ff_in_over_bytes));
-
+    // Expected per second (src/audio.cpp, 48 kHz x 4 ch x 16 bit in): pcm
+    // blocks of 512 frames 93.75; resample 93.75 (480 frames out each); Opus
+    // encodes 93.75 of 200 B; 0x39 reports 46.875 (2 haptics + 2 Opus frames).
     const uint32_t n_enc = s.enc_wall.n - l.enc_wall.n;
     const uint32_t n_cpu = s.enc_cpu.n - l.enc_cpu.n;
     uint64_t e[C_N];
@@ -856,7 +897,8 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     diag_logf_mon("[aud-wrk] t=%lu resample +%lu (exp 93.75/s) us %lu/%lu/%lu | opus enc +%lu (exp 93.75/s) fail +%lu"
                   " len %lu..%lu (exp 200) | wall us %lu/%lu/%lu | own cpu us %lu/%lu/%lu = %u.%u%% of the core"
                   " (budget 10667 us per encode on the whole core) | per encode %lu kcycles %lu kinstr IPC %s,"
-                  " I$ miss %s, D$ read miss %s | mic dec +%lu wall avg %lu max %lu us\r\n",
+                  " I$ miss %s, D$ read miss %s | usb fifo before read %lu..%lu B, audio_loop max %lu/pass,"
+                  " 0x39 interval max %lu us (exp 21333)\r\n",
                   (unsigned long) now_ms, (unsigned long) (s.rs_wall.n - l.rs_wall.n), (unsigned long) min_or_0(s.rs_wall),
                   (unsigned long) avg(s.rs_wall, l.rs_wall), (unsigned long) s.rs_wall.max, (unsigned long) n_enc,
                   (unsigned long) (s.enc_fail - l.enc_fail), (unsigned long) s.enc_len_min,
@@ -866,52 +908,12 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
                   (unsigned long) s.enc_cpu.max, enc_share_pm / 10, enc_share_pm % 10,
                   (unsigned long) (n_cpu ? e[C_CYC] / n_cpu / 1000u : 0), (unsigned long) (n_cpu ? e[C_INS] / n_cpu / 1000u : 0),
                   ratio2(ipc, sizeof(ipc), e[C_INS], e[C_CYC]), per_kinstr(im, sizeof(im), e[C_IM], e[C_IA], e[C_INS]),
-                  per_kinstr(dm, sizeof(dm), e[C_DM], e[C_DA], e[C_INS]), (unsigned long) (s.dec_wall.n - l.dec_wall.n),
-                  (unsigned long) avg(s.dec_wall, l.dec_wall), (unsigned long) s.dec_wall.max);
-
-    // Queues (computed). In = what the stage before produced, out = what the
-    // stage after took; the rest, less the change in level, was dropped.
-    const size_t lp = audio_fifo.level(), lo = audio_spk_fifo.level(), lh = haptics_fifo.level();
-    const uint32_t frames_in = rd_bytes / 8u;
-    const uint32_t d39 = s.id39 - l.id39, d36 = s.id36 - l.id36;
-    const uint32_t opus_out = 2u * d39 + d36;
-    const int32_t opus_drop = static_cast<int32_t>(n_enc) - static_cast<int32_t>(opus_out) -
-                              (static_cast<int32_t>(lo) - static_cast<int32_t>(g_lvl_opus_last));
-    const uint32_t n_rs = s.rs_wall.n - l.rs_wall.n;
-    // pcm blocks into the queue: about frames/512 (audio_loop's partial block
-    // carries over, hence "~").
-    const uint32_t pcm_in = frames_in / 512u;
-    const int32_t pcm_drop = static_cast<int32_t>(pcm_in) - static_cast<int32_t>(n_rs) -
-                             (static_cast<int32_t>(lp) - static_cast<int32_t>(g_lvl_pcm_last));
-    // haptics: 48 kHz -> 3 kHz, 32 frames per element = 512 input frames.
-    const int32_t hap_drop = static_cast<int32_t>(pcm_in) - static_cast<int32_t>(opus_out) -
-                             (static_cast<int32_t>(lh) - static_cast<int32_t>(g_lvl_hap_last));
-    g_lvl_pcm_last = lp;
-    g_lvl_opus_last = lo;
-    g_lvl_hap_last = lh;
-    diag_logf_mon("[aud-q] t=%lu frames read +%lu (exp 48000/s) | pcm in ~%lu, to resample %lu, dropped ~%ld, now %u/2"
-                  " | opus in %lu, to bt %lu, dropped %ld, now %u/2 | haptics in ~%lu, to bt %lu, dropped ~%ld, now %u/2"
-                  " | bt speaker frames +%lu (exp 45000/s) | send_fifo full at bt_write +%lu, now %u/10"
-                  " | injected drops +%lu (injector %s)\r\n",
-                  (unsigned long) now_ms, (unsigned long) frames_in, (unsigned long) pcm_in, (unsigned long) n_rs,
-                  (long) pcm_drop, (unsigned) lp, (unsigned long) n_enc, (unsigned long) opus_out, (long) opus_drop,
-                  (unsigned) lo, (unsigned long) pcm_in, (unsigned long) opus_out, (long) hap_drop, (unsigned) lh,
-                  (unsigned long) (opus_out * 480u), (unsigned long) (s.send_full - l.send_full),
-                  (unsigned) send_fifo.level(), (unsigned long) (g_inj_skipped - g_inj_skipped_last),
-                  g_inj_phase == 1 ? "ON" : "OFF");
-    g_inj_skipped_last = g_inj_skipped;
-
-    diag_logf_mon("[aud-bt] t=%lu reports 0x39 +%lu (exp 46.875/s) 0x36 +%lu 0x32 +%lu 0x31 +%lu other +%lu"
-                  " | 0x39 packetCounter step != 2: +%lu | seq nibble repeats +%lu, gaps +%lu (bt.cpp's own writes"
-                  " also advance it) | 0x39 interval max %lu us (exp 21333), over 32 ms +%lu\r\n",
-                  (unsigned long) now_ms, (unsigned long) d39, (unsigned long) d36, (unsigned long) (s.id32 - l.id32),
-                  (unsigned long) (s.id31 - l.id31), (unsigned long) (s.id_other - l.id_other),
-                  (unsigned long) (s.pc_bad - l.pc_bad), (unsigned long) (s.seq_repeat - l.seq_repeat),
-                  (unsigned long) (s.seq_gap - l.seq_gap), (unsigned long) s.gap39_max_us,
-                  (unsigned long) (s.gap39_over32 - l.gap39_over32));
+                  per_kinstr(dm, sizeof(dm), e[C_DM], e[C_DA], e[C_INS]), (unsigned long) (s.lvl_seen ? s.lvl_min : 0),
+                  (unsigned long) (s.lvl_seen ? s.lvl_max : 0), (unsigned long) s.pump_max,
+                  (unsigned long) s.gap39_max_us);
 
     // CPU per task over the same interval.
-    static CpuNow snap[kSlots];
+    static CpuNow snap[kSlots] __attribute__((section(".wifi_ram.ds5_prof")));
     static void *tcbs[kSlots];
     static char names[kSlots][configMAX_TASK_NAME_LEN];
     uint32_t switches, slots_full;
@@ -924,8 +926,8 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
         switches = g_switches;
         slots_full = g_slots_full;
     });
-    static char buf[900];
-    uint64_t sum_cyc = 0;
+    static char buf[900] __attribute__((section(".wifi_ram.ds5_prof")));
+    uint64_t sum_cyc = 0, cyc_main = 0, cyc_worker = 0, cyc_btc = 0, cyc_rest = 0;
     int n = snprintf(buf, sizeof(buf), "[cpu] t=%lu in %u ms, %lu context switches; per task: %% of the time, IPC,"
                      " I$ / D$-read misses per 1000 instr:", (unsigned long) now_ms, el_ms,
                      (unsigned long) (switches - g_cpu_last_switches));
@@ -942,6 +944,15 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
             cl.c[k] = snap[i].c[k];
         }
         sum_cyc += d[C_CYC];
+        if (strncmp(names[i], "ds5_main", sizeof(names[i])) == 0) {
+            cyc_main += d[C_CYC];
+        } else if (strncmp(names[i], "audio_worker", sizeof(names[i])) == 0) {
+            cyc_worker += d[C_CYC];
+        } else if (strncmp(names[i], "btblecontroller", sizeof(names[i])) == 0) {
+            cyc_btc += d[C_CYC];
+        } else {
+            cyc_rest += d[C_CYC];
+        }
         if (el_us == 0 || d[C_US] == 0) continue;
         const unsigned pm = static_cast<unsigned>(d[C_US] * 1000u / el_us);
         char tipc[16], tim[40], tdm[40];
@@ -963,30 +974,7 @@ extern "C" void bl616_diag_audio_lines(uint32_t now_ms) {
     g_cpu_last_switches = switches;
     diag_logf_mon("%s\r\n", buf);
 
-    print_mic_line(now_ms, el_ms, s, l);
+    print_w_line(now_ms, el_us, s, cyc_main, cyc_worker, cyc_btc, cyc_rest);
 
     g_last = s;
-}
-
-// Variant V: the configuration descriptor exactly as the host gets it (after
-// usb_hid_bl616.cpp's link-time rewrite), every 60 s, 32 bytes a line, so the
-// audio part can be compared byte for byte with the Pico build's and a real
-// DualSense's. tud_descriptor_configuration_cb here is the wrapped one.
-extern "C" void bl616_diag_cfg_dump(uint32_t now_ms) {
-    const uint8_t *d = tud_descriptor_configuration_cb(0);
-    if (d == nullptr) {
-        diag_logf_mon("[usbcfg] t=%lu no configuration descriptor\r\n", (unsigned long) now_ms);
-        return;
-    }
-    const unsigned total = static_cast<unsigned>(d[2] | (d[3] << 8));
-    diag_logf_mon("[usbcfg] t=%lu configuration descriptor as served: %u bytes, %u interfaces\r\n",
-                  (unsigned long) now_ms, total, static_cast<unsigned>(d[4]));
-    for (unsigned off = 0; off < total && off < 1024u; off += 32u) {
-        char line[32 * 3 + 1];
-        int n = 0;
-        for (unsigned i = off; i < off + 32u && i < total; i++) {
-            n += snprintf(line + n, sizeof(line) - n, "%02x ", d[i]);
-        }
-        diag_logf_mon("[usbcfg] %04x: %s\r\n", off, line);
-    }
 }

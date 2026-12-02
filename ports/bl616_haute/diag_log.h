@@ -66,10 +66,19 @@ const char *diag_worker_state_name(uint32_t state);
  * USB device on the bus (diag_probes.c), so that log can be read without a
  * pad; the shared firmware otherwise hides USB until a pad connects. */
 int diag_prev_boot_kept(void);
-/* diag_audio.cpp, variant T: one [sched] line (worker blocks and wakes,
- * main-loop passes), every second while an audio stream is open, else every
- * 5 s. Monitor task only. */
-void bl616_diag_sched_line(uint32_t now_ms, int streaming);
+/* diag_audio.cpp, variant W: the cycles a task spends in one stage of the
+ * audio path, summed for the [w] line. diag_stage_begin() returns the calling
+ * task's own cycle count; diag_stage_end() adds what the task ran since. */
+#define DIAG_STAGE_AUDIO_LOOP    0u /* main: audio_loop(), whole (audio_pump_bl616.cpp) */
+#define DIAG_STAGE_USB_READ      1u /* main: tud_audio_read() inside it */
+#define DIAG_STAGE_BT_SEND_AUDIO 2u /* main: bt_write() of the audio reports, inside it */
+#define DIAG_STAGE_BT_SEND_OTHER 3u /* main: bt_write() of the host's output reports */
+#define DIAG_STAGE_RESAMPLE      4u /* worker: speaker_resample_process() */
+#define DIAG_STAGE_ENCODE        5u /* worker: opus_encode_float() */
+#define DIAG_STAGE_COUNT         6u
+uint32_t diag_stage_begin(void);
+void diag_stage_end(uint32_t stage, uint32_t begin);
+void diag_stage_audio_loop(int inside);
 
 /* --------------------------------------------------- main-loop position */
 
@@ -146,6 +155,10 @@ struct diag_counters {
     volatile uint32_t usb_iso_out_min;    /* shortest / longest EP1 completion since the last audio line */
     volatile uint32_t usb_iso_out_max;
     volatile uint32_t usb_disc_caller;    /* return address of the latest tud_disconnect()/tud_connect() caller */
+    /* Variant W: what the measuring costs. Cycles inside the timer 0 handler
+     * (the program-counter sampler), and how many times it ran. */
+    volatile uint32_t sampler_cycles;
+    volatile uint32_t sampler_runs;
 };
 extern struct diag_counters diag_cnt;
 
@@ -176,10 +189,9 @@ void bl616_dcd_iso_zlp_counts(uint32_t *soft, uint32_t *tx0_ignored);
 void diag_prof_sample(uint32_t pc);
 void bl616_diag_prof_line(uint32_t now_ms, int streaming);
 /* dcd_bl616.c, variant V: every audio-related control request since boot and
- * how it was answered ([usbrec] lines). diag_audio.cpp: the configuration
- * descriptor exactly as served ([usbcfg] lines). Monitor task only. */
+ * how it was answered ([usbrec] lines). Monitor task only. Not called since
+ * variant W (the question it answered is closed); kept for the next one. */
 void bl616_dcd_usbrec_print(uint32_t now_ms);
-void bl616_diag_cfg_dump(uint32_t now_ms);
 /* entry_bl616.cpp, variant P: one line of audio pipeline state (queue levels,
  * TinyUSB's speaker FIFO, the worker's state and stack). */
 void bl616_diag_audio_state(char *buf, uint32_t cap);

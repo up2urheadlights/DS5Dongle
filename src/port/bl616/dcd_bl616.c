@@ -1258,7 +1258,7 @@ struct usbrec_entry {
     uint16_t data_len; /* bytes of the data stage the device sent or received */
     uint8_t flags;     /* 1 data sent (IN), 2 data received (OUT), 4 EP0 stalled */
 };
-static struct usbrec_entry g_usbrec[USBREC_KEEP + USBREC_RING];
+static struct usbrec_entry g_usbrec[USBREC_KEEP + USBREC_RING] __attribute__((section(".wifi_ram.ds5_usbrec")));
 static uint32_t g_usbrec_count;      /* requests recorded since boot */
 static volatile int32_t g_usbrec_cur = -1; /* entry of the control transfer in progress, -1 = not recorded */
 

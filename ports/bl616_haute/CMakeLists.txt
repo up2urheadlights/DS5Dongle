@@ -60,6 +60,7 @@ set(FW_SOURCES
     "${SRC_DIR}/battery_led.cpp"
     "${SRC_DIR}/wake.cpp"
     "${SRC_DIR}/button_shortcut.cpp"
+    "${SRC_DIR}/touchpad_mouse.cpp"
     "${SRC_DIR}/wdl_resample.cpp"
     "${SRC_DIR}/port/bl616/port_bl616.cpp"
     "${SRC_DIR}/port/bl616/bt_transport_bl616.cpp"
@@ -83,6 +84,10 @@ set(FW_CXX_SOURCES ${FW_SOURCES})
 list(FILTER FW_CXX_SOURCES INCLUDE REGEX "\\.cpp$")
 set_source_files_properties(${FW_CXX_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-std=gnu++20;-fsigned-char")
+# This toolchain's <cmath> leaves the C99 functions out of namespace std; the
+# touchpad mouse calls std::trunc (src/port/bl616/cmath_compat_bl616.h).
+set_property(SOURCE "${SRC_DIR}/touchpad_mouse.cpp" APPEND PROPERTY
+    COMPILE_OPTIONS "-include;${SRC_DIR}/port/bl616/cmath_compat_bl616.h")
 
 # ------------------------------------------------------------------- BTstack
 

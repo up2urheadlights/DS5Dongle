@@ -9,12 +9,14 @@
 #include "port/port_platform.h"
 
 extern bool usb_keyboard_only;
+extern bool usb_sleep_mode;
 extern bool usb_reconfiguring;
 uint8_t usb_keyboard_instance();
 void usb_reconnect(bool keyboard_only);
 #if defined(PORT_ONDIE_BT_CONTROLLER)
-void usb_reconnect_task(); // main loop: completes a usb_reconnect() once its 150 ms gap has passed
+void usb_reconnect_task(); // main loop: completes a usb_reconnect() once its gap has passed
 #endif
+void usb_reconnect_sleep();
 
 extern uint8_t mute[2]; // 0: SPEAKER(0x02) 1: MIC(0x05)
 extern float volume[2]; // 0: SPEAKER(0x02) 1: MIC(0x05)

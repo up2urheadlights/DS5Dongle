@@ -24,6 +24,10 @@
 // in all (the FIFO's depth in packets). The extra calls also run the mic pacing
 // and audio_bt_task() again; both only act when they have something to do (the
 // mic is paced by the clock, the BT task by its queue levels).
+//
+// Variant S: the worker now runs above the main loop, so the main loop waits
+// out each Opus encode and then finds several packets waiting. The FIFO holds
+// 16 packets for that (bl616_tusb_mem.h), and the limit below follows it.
 
 #include <cstdint>
 
@@ -40,7 +44,11 @@ namespace {
 // One 1 ms packet of the speaker stream: 48 frames x 4 channels x 2 bytes, the
 // size of audio_loop()'s read buffer (audio.cpp, int16_t raw[192]).
 constexpr uint16_t kPacketBytes = 48 * 4 * 2;
-constexpr int kMaxCallsPerPass = 8;
+// The FIFO's depth in whole packets: 16 since variant S (bl616_tusb_mem.h),
+// when the main loop started waiting out whole Opus encodes and so finds more
+// packets waiting at once.
+constexpr int kMaxCallsPerPass = CFG_TUD_AUDIO_FUNC_1_EP_OUT_SW_BUF_SZ / kPacketBytes;
+static_assert(kMaxCallsPerPass >= 8, "speaker FIFO smaller than the shared default");
 } // namespace
 
 extern "C" void __real__Z10audio_loopv(void);
@@ -49,6 +57,9 @@ extern "C" void __wrap__Z10audio_loopv(void);
 extern "C" void PORT_FAST_FUNC(__wrap__Z10audio_loopv)(void) {
 #if DS5_BL616_DIAG_LOG
     diag_set_where(DIAG_WHERE_AUDIO_LOOP);
+    // Variant W: the cycles audio_loop() costs the main task, for the [w] line.
+    diag_stage_audio_loop(1);
+    const uint32_t stage_begin = diag_stage_begin();
 #endif
     int calls = 1;
     __real__Z10audio_loopv();
@@ -57,6 +68,8 @@ extern "C" void PORT_FAST_FUNC(__wrap__Z10audio_loopv)(void) {
         ++calls;
     }
 #if DS5_BL616_DIAG_LOG
+    diag_stage_end(DIAG_STAGE_AUDIO_LOOP, stage_begin);
+    diag_stage_audio_loop(0);
     diag_audio_note_pump(static_cast<uint32_t>(calls));
     diag_set_where(DIAG_WHERE_AUDIO_LOOP | DIAG_WHERE_RETURNED);
 #endif

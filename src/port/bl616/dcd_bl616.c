@@ -105,10 +105,24 @@ typedef struct {
     volatile bool active;
     uint8_t *buf;
     uint16_t len;
+    /* Variant U: an isochronous IN transfer of zero bytes, completed by this
+     * driver one frame later instead of by the controller (iso_zlp_service). */
+    volatile bool zlp_deferred;
+    uint32_t zlp_sfn; /* SOF frame number when it was armed */
+    uint32_t zlp_us;  /* machine timer when it was armed */
 } ep_state_t;
 
 static ep_state_t ep_in[EP_COUNT];
 static ep_state_t ep_out[EP_COUNT];
+
+/* Variant U, production too: isochronous IN zero-length transfers completed by
+ * the driver (iso_zlp_service), and zero-length-sent interrupts that arrived
+ * for an isochronous IN endpoint and were ignored. */
+static volatile uint32_t g_iso_zlp_soft;
+static volatile uint32_t g_iso_tx0_ignored;
+#if DS5_BL616_DIAG_LOG
+static volatile uint32_t g_iso_in_bytes; /* EP2 data bytes completed */
+#endif
 
 /* The VDMA writes the SETUP packet here; keep it out of the data cache. */
 static __attribute__((section(".noncacheable"), aligned(4))) uint8_t setup_buf[8];
@@ -155,6 +169,15 @@ static volatile uint32_t g_diag_win_until_ms;
 static volatile uint32_t g_diag_win_lines;
 static volatile uint8_t g_diag_win_first[3];
 static volatile uint32_t g_diag_arm_us[3];
+
+/* Variant V: the audio-related control requests and how each was answered
+ * (usbrec_*, below diag_usb_setup), kept apart from the log ring so the
+ * enumeration is still readable when the ring has wrapped (variant U's
+ * capture began at t~92 s and lost everything before t=79 s). */
+static void usbrec_setup(const uint8_t *s);
+static void usbrec_in_data(const uint8_t *data, uint16_t len);
+static void usbrec_out_data(const uint8_t *data, uint32_t len);
+static void usbrec_stall(void);
 
 /* The last USB events, in two rings: bus and control events, and EP1/EP2 data
  * events (EP3/EP4 HID traffic is only counted). Dumped by bl616_dcd_diag_dump(). */
@@ -435,6 +458,71 @@ static inline void send_zlp(uint8_t ep_idx)
     putreg32(regval, BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
 }
 
+/* Withdraws a zero-length IN request the controller has not sent, and clears
+ * its sent-status bit. Variant T's log read INMPS2 = 0x000080c4 at the second
+ * and third mic opens (t=122750, 131062): the TX0BYTE bit set at the first
+ * open (t=53386) was still pending 69 s later. */
+static inline void cancel_zlp(uint8_t ep_idx)
+{
+    uint32_t regval = getreg32(BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
+    if (regval & USB_TX0BYTE_IEP1) {
+        putreg32(regval & ~USB_TX0BYTE_IEP1, BFLB_USB_BASE + USB_DEV_INMPS1_OFFSET + (ep_idx - 1) * 4);
+    }
+    putreg32(1u << (ep_idx - 1), BFLB_USB_BASE + USB_DEV_TXZ_OFFSET);
+}
+
+/* Variant U: isochronous IN with nothing to send.
+ *
+ * TinyUSB's audio driver arms a zero-length IN transfer when the mic stream
+ * opens (audio_device.c, audiod_set_interface: "Schedule first transmit ...
+ * a ZLP is loaded"), and again whenever its FIFO is empty, and it moves on to
+ * real samples only when that transfer completes. This driver used to send it
+ * with the controller's TX0BYTE request and complete it on the TX0BYTE
+ * interrupt. Variant T measured the result: ep 0x82 armed 3 times, all
+ * len=0, completed 0 times in 3.5 minutes, the TX0BYTE request still pending
+ * at the next open; so the mic endpoint never carried a sample.
+ *
+ * Here the zero-length transfer is not handed to the controller at all. It is
+ * completed by the driver once the bus has moved on a frame (the SOF frame
+ * number changed, or 1 ms passed), from the USB interrupt and from the main
+ * loop (bl616_dcd_poll). TinyUSB then arms the next packet from its FIFO,
+ * which audio_loop() fills one 1 ms slice at a time. An IN token that finds
+ * the FIFO empty in that one frame gets whatever the controller sends for an
+ * empty isochronous FIFO, which isochronous transfers tolerate.
+ *
+ * Returns a bit per endpoint number whose transfer is now complete; the
+ * caller reports them (with the controller interrupt masked or from it). */
+static uint8_t iso_zlp_take_due(void)
+{
+    uint8_t due = 0;
+    uint32_t const sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+    uint32_t const us = (uint32_t)bflb_mtimer_get_time_us();
+    for (uint8_t i = 1; i < EP_COUNT; i++) {
+        ep_state_t *ep = &ep_in[i];
+        if (!ep->zlp_deferred) {
+            continue;
+        }
+        if (sfn == ep->zlp_sfn && (uint32_t)(us - ep->zlp_us) < 1000u) {
+            continue;
+        }
+        ep->zlp_deferred = false;
+        ep->active = false;
+        g_iso_zlp_soft++;
+        due |= (uint8_t)(1u << i);
+    }
+    return due;
+}
+
+static void iso_zlp_report(uint8_t due, bool in_isr)
+{
+    for (uint8_t i = 1; i < EP_COUNT; i++) {
+        if (due & (1u << i)) {
+            DIAG(diag_cnt.usb_done_in[i]++; diag_iso_trace(true, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, 0));
+            dcd_event_xfer_complete(0, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, XFER_RESULT_SUCCESS, in_isr);
+        }
+    }
+}
+
 static uint32_t group_intstatus(uint8_t group)
 {
     switch (group) {
@@ -703,13 +791,33 @@ bool bl616_dcd_started(void)
 
 /* Main loop (bt_transport_poll): if Bluetooth has not come up 20 s after
  * boot, start USB anyway so a keyboard-only or unpaired adapter still
- * enumerates. Normally bl616_dcd_start() has already run. */
+ * enumerates. Normally bl616_dcd_start() has already run.
+ * Variant U: also completes a deferred isochronous zero-length IN transfer
+ * whose frame has passed (iso_zlp_take_due), in case no USB interrupt came. */
 void bl616_dcd_poll(void)
 {
-    if (!g_started && bflb_mtimer_get_time_ms() >= 20000u) {
-        printf("[USB] Bluetooth not up after 20 s; starting USB anyway\r\n");
-        bl616_dcd_start();
+    if (!g_started) {
+        if (bflb_mtimer_get_time_ms() >= 20000u) {
+            printf("[USB] Bluetooth not up after 20 s; starting USB anyway\r\n");
+            bl616_dcd_start();
+        }
+        return;
     }
+    uintptr_t const flags = bflb_irq_save();
+    uint8_t const due = iso_zlp_take_due();
+    bflb_irq_restore(flags);
+    if (due != 0) {
+        iso_zlp_report(due, false);
+    }
+}
+
+/* Variant U: totals since boot for the [mic] line and the production record:
+ * isochronous zero-length IN transfers the driver completed itself, and
+ * TX0BYTE interrupts ignored on an isochronous IN endpoint. */
+void bl616_dcd_iso_zlp_counts(uint32_t *soft, uint32_t *tx0_ignored)
+{
+    *soft = g_iso_zlp_soft;
+    *tx0_ignored = g_iso_tx0_ignored;
 }
 
 /* ------------------------------------------------------------ controller API */
@@ -826,10 +934,14 @@ static bool ep_configure(tusb_desc_endpoint_t const *desc)
     ep->type = type;
     ep->enable = true;
     ep->active = false;
+    ep->zlp_deferred = false;
 
     if (tu_edpt_dir(ep_addr) == TUSB_DIR_IN) {
         set_inep_mps(ep_idx, mps);
         set_mult(ep_idx, 0);
+        /* A zero-length request left from an earlier opening of this
+         * endpoint would otherwise go out, and complete, under the new one. */
+        cancel_zlp(ep_idx);
     } else {
         set_outep_mps(ep_idx, mps);
     }
@@ -918,11 +1030,13 @@ void dcd_edpt_close_all(uint8_t rhport)
     for (uint8_t i = 1; i < EP_COUNT; i++) {
         ep_in[i].enable = false;
         ep_in[i].active = false;
+        ep_in[i].zlp_deferred = false;
         ep_out[i].enable = false;
         ep_out[i].active = false;
         if (g_started) {
             vdma_stop((uint8_t)(i - 1));
             reset_fifo((uint8_t)(i - 1));
+            cancel_zlp(i);
         }
     }
 }
@@ -959,6 +1073,7 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
         ep->buf = buffer;
         ep->len = n;
         ep->active = true;
+        DIAG(if (in) { usbrec_in_data(buffer, total_bytes); });
         if (in && addr_is_cached(buffer)) {
             bflb_l1c_dcache_clean_range(buffer, n);
         }
@@ -971,7 +1086,13 @@ bool dcd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buffer, uint16_t to
     ep->active = true;
     DIAG(diag_iso_trace(false, ep_addr, total_bytes, total_bytes));
     if (in) {
-        if (total_bytes == 0) {
+        if (total_bytes == 0 && ep->type == TUSB_XFER_ISOCHRONOUS) {
+            /* Variant U: completed by this driver one frame later
+             * (iso_zlp_take_due), not by the controller. */
+            ep->zlp_sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+            ep->zlp_us = (uint32_t)bflb_mtimer_get_time_us();
+            __atomic_store_n(&ep->zlp_deferred, true, __ATOMIC_SEQ_CST);
+        } else if (total_bytes == 0) {
             send_zlp(ep_idx); /* completes on the TX0BYTE interrupt */
         } else {
             if (addr_is_cached(buffer)) {
@@ -1003,6 +1124,7 @@ void dcd_edpt_stall(uint8_t rhport, uint8_t ep_addr)
     }
     DIAG(ev_push(false, EV_STALL, ep_addr, 0, 0));
     if (ep_idx == 0) {
+        DIAG(usbrec_stall());
         regval = getreg32(BFLB_USB_BASE + USB_DEV_CXCFE_OFFSET);
         regval |= USB_CX_STL;
         putreg32(regval, BFLB_USB_BASE + USB_DEV_CXCFE_OFFSET);
@@ -1049,6 +1171,7 @@ static void diag_usb_setup(const uint8_t *s)
     const uint16_t index = (uint16_t)(s[4] | (s[5] << 8));
     diag_cnt.usb_setup++;
     diag_note_usb_isr(1, s);
+    usbrec_setup(s);
     g_diag_suspended = false;
     ev_push(false, EV_SETUP, 0, (uint16_t)(type | (req << 8)), (uint32_t)value | ((uint32_t)index << 16));
     if (g_speed_after_reset_pending) {
@@ -1110,6 +1233,183 @@ static void diag_usb_setup(const uint8_t *s)
     }
 }
 
+/* ------------------------------------------------ variant V: request record
+ *
+ * Variant U's capture saw no SET_INTERFACE and no class request at all while
+ * Sound Recorder ran, and it began after the ring had wrapped, so how Windows
+ * set the device up was lost. This records every request that concerns the
+ * audio function, with what the device answered: the SETUP, the first bytes
+ * of the data stage in either direction, and whether EP0 was stalled. The
+ * first USBREC_KEEP requests since boot are kept for good; later ones go in a
+ * ring of USBREC_RING. The monitor prints the whole record every 60 s
+ * (bl616_dcd_usbrec_print), so a capture started late still gets it.
+ *
+ * Recorded: SET_CONFIGURATION, SET_INTERFACE and GET_INTERFACE on any
+ * interface but the HID one (3), class requests to interfaces 0-2 (and their
+ * entities), every request to an endpoint, and GET_DESCRIPTOR(configuration).
+ * Not recorded: the HID interface, whose GET_REPORT carries this log. */
+#define USBREC_KEEP 40u
+#define USBREC_RING 24u
+#define USBREC_DATA 6u
+struct usbrec_entry {
+    uint32_t t_ms;
+    uint8_t setup[8];
+    uint8_t data[USBREC_DATA];
+    uint16_t data_len; /* bytes of the data stage the device sent or received */
+    uint8_t flags;     /* 1 data sent (IN), 2 data received (OUT), 4 EP0 stalled */
+};
+static struct usbrec_entry g_usbrec[USBREC_KEEP + USBREC_RING] __attribute__((section(".wifi_ram.ds5_usbrec")));
+static uint32_t g_usbrec_count;      /* requests recorded since boot */
+static volatile int32_t g_usbrec_cur = -1; /* entry of the control transfer in progress, -1 = not recorded */
+
+static bool usbrec_wanted(const uint8_t *s)
+{
+    const uint8_t type = s[0], req = s[1];
+    const uint8_t itf = s[4];
+    const uint8_t recipient = type & 0x1Fu;
+    const uint8_t kind = (type >> 5) & 0x3u; /* 0 standard, 1 class */
+    if (recipient == 2u) {
+        return true; /* endpoint */
+    }
+    if (kind == 0u && type == 0x00u && req == 0x09u) {
+        return true; /* SET_CONFIGURATION */
+    }
+    if (kind == 0u && type == 0x80u && req == 0x06u && s[3] == 0x02u) {
+        return true; /* GET_DESCRIPTOR(configuration) */
+    }
+    if (recipient == 1u && itf != 3u) {
+        if (kind == 1u) {
+            return true; /* class request to the audio interfaces / entities */
+        }
+        if (kind == 0u && (req == 0x0Bu || req == 0x0Au)) {
+            return true; /* SET_INTERFACE / GET_INTERFACE */
+        }
+    }
+    return false;
+}
+
+static void usbrec_setup(const uint8_t *s)
+{
+    if (!usbrec_wanted(s)) {
+        g_usbrec_cur = -1;
+        return;
+    }
+    const uint32_t n = g_usbrec_count++;
+    const uint32_t slot = n < USBREC_KEEP ? n : USBREC_KEEP + (n - USBREC_KEEP) % USBREC_RING;
+    struct usbrec_entry *e = &g_usbrec[slot];
+    e->t_ms = (uint32_t)bflb_mtimer_get_time_ms();
+    memcpy(e->setup, s, 8);
+    e->data_len = 0;
+    e->flags = 0;
+    g_usbrec_cur = (int32_t)slot;
+}
+
+static void usbrec_in_data(const uint8_t *data, uint16_t len)
+{
+    const int32_t c = g_usbrec_cur;
+    if (c < 0 || data == NULL || len == 0) {
+        return;
+    }
+    struct usbrec_entry *e = &g_usbrec[c];
+    if (e->flags & 1u) {
+        return; /* a later packet of the same data stage */
+    }
+    memcpy(e->data, data, len < USBREC_DATA ? len : USBREC_DATA);
+    e->data_len = len;
+    e->flags |= 1u;
+}
+
+static void usbrec_out_data(const uint8_t *data, uint32_t len)
+{
+    const int32_t c = g_usbrec_cur;
+    if (c < 0 || data == NULL) {
+        return;
+    }
+    struct usbrec_entry *e = &g_usbrec[c];
+    if (e->flags & 2u) {
+        return;
+    }
+    memcpy(e->data, data, len < USBREC_DATA ? len : USBREC_DATA);
+    e->data_len = (uint16_t)len;
+    e->flags |= 2u;
+}
+
+static void usbrec_stall(void)
+{
+    const int32_t c = g_usbrec_cur;
+    if (c >= 0) {
+        g_usbrec[c].flags |= 4u;
+    }
+}
+
+static const char *usbrec_name(const uint8_t *s, char *buf, size_t cap)
+{
+    const uint8_t type = s[0], req = s[1];
+    const uint16_t value = (uint16_t)(s[2] | (s[3] << 8));
+    const uint16_t index = (uint16_t)(s[4] | (s[5] << 8));
+    if (type == 0x00u && req == 0x09u) {
+        snprintf(buf, cap, "SET_CONFIGURATION %u", value);
+    } else if (type == 0x80u && req == 0x06u) {
+        snprintf(buf, cap, "GET_DESCRIPTOR configuration");
+    } else if ((type & 0x60u) == 0 && req == 0x0Bu) {
+        snprintf(buf, cap, "SET_INTERFACE itf %u alt %u", index & 0xFFu, value);
+    } else if ((type & 0x60u) == 0 && req == 0x0Au) {
+        snprintf(buf, cap, "GET_INTERFACE itf %u", index & 0xFFu);
+    } else if ((type & 0x60u) == 0x20u) {
+        static const char *const reqs[] = {"?", "SET_CUR", "SET_MIN", "SET_MAX", "SET_RES"};
+        static const char *const greqs[] = {"GET_CUR", "GET_MIN", "GET_MAX", "GET_RES"};
+        const char *r = req >= 0x81u && req <= 0x84u ? greqs[req - 0x81u] : (req <= 4u ? reqs[req] : "?");
+        const unsigned cs = value >> 8;
+        if ((type & 0x1Fu) == 2u) {
+            snprintf(buf, cap, "%s endpoint 0x%02x control %u", r, index & 0xFFu, cs);
+        } else {
+            snprintf(buf, cap, "%s itf %u entity %u control %u (%s) channel %u", r, index & 0xFFu, index >> 8, cs,
+                     cs == 1u ? "mute" : cs == 2u ? "volume" : cs == 7u ? "AGC" : "other", value & 0xFFu);
+        }
+    } else {
+        snprintf(buf, cap, "standard req 0x%02x to %s", req, (type & 0x1Fu) == 2u ? "endpoint" : "interface");
+    }
+    return buf;
+}
+
+/* Monitor task, every 60 s: the whole record. */
+void bl616_dcd_usbrec_print(uint32_t now_ms)
+{
+    const uint32_t count = g_usbrec_count;
+    diag_logf("[usbrec] t=%lu %lu audio-related control request(s) since boot; the first %u kept, then the last %u"
+              " (flags: IN = data the device sent, OUT = data it received, STALL = EP0 stalled = request refused)\r\n",
+              (unsigned long)now_ms, (unsigned long)count, (unsigned)USBREC_KEEP, (unsigned)USBREC_RING);
+    const uint32_t kept = count < USBREC_KEEP ? count : USBREC_KEEP;
+    const uint32_t ring = count > USBREC_KEEP ? (count - USBREC_KEEP < USBREC_RING ? count - USBREC_KEEP : USBREC_RING) : 0u;
+    for (uint32_t k = 0; k < kept + ring; k++) {
+        uint32_t slot, seq;
+        if (k < kept) {
+            slot = k;
+            seq = k;
+        } else {
+            seq = count - ring + (k - kept);
+            slot = USBREC_KEEP + (seq - USBREC_KEEP) % USBREC_RING;
+        }
+        struct usbrec_entry e;
+        uintptr_t const f = bflb_irq_save();
+        e = g_usbrec[slot];
+        bflb_irq_restore(f);
+        char name[96], data[48];
+        int dn = 0;
+        data[0] = '\0';
+        if (e.flags & 3u) {
+            dn = snprintf(data, sizeof(data), " %s %u B:", (e.flags & 1u) ? "IN" : "OUT", (unsigned)e.data_len);
+            for (uint32_t i = 0; i < USBREC_DATA && i < e.data_len && dn > 0 && dn < (int)sizeof(data) - 4; i++) {
+                dn += snprintf(data + dn, sizeof(data) - dn, " %02x", e.data[i]);
+            }
+        }
+        diag_logf("[usbrec] #%lu t=%lu %02x %02x %02x%02x %02x%02x %02x%02x %s ->%s%s%s\r\n", (unsigned long)seq,
+                  (unsigned long)e.t_ms, e.setup[0], e.setup[1], e.setup[3], e.setup[2], e.setup[5], e.setup[4],
+                  e.setup[7], e.setup[6], usbrec_name(e.setup, name, sizeof(name)), data,
+                  (e.flags & 4u) ? " STALL" : "", (e.flags & 7u) == 0 ? " ok, no data stage" : "");
+    }
+}
+
 /* Read only: the error bits of the interrupt groups, masked ones included
  * (none of them is enabled, so none is ever cleared). */
 void bl616_dcd_diag_status(uint32_t *isg0, uint32_t *isg2, uint32_t *isg3, int *started, int *connected)
@@ -1132,6 +1432,31 @@ void bl616_dcd_diag_waits(uint32_t *timeouts, uint32_t *cx_preempted)
 {
     *timeouts = g_wait_timeouts;
     *cx_preempted = g_cx_vdma_preempted;
+}
+
+/* Variant U, the [mic] line: EP2 (mic, isochronous IN) data bytes completed
+ * since boot; its INMPS register (bit 15 = a zero-length request pending);
+ * DEV_ISE, the controller's per-endpoint isochronous error bits (bits 0-3
+ * abort error EP1-4, bits 16-19 sequence error EP1-4), read and then written
+ * back to clear it, ASSUMING write-one-to-clear as DEV_TXZ/RXZ are (not
+ * verified: if a bit shows on every line, the write did not clear it); the SOF
+ * frame number;
+ * and whether a driver-completed zero-length transfer is waiting. */
+void bl616_dcd_diag_mic(uint32_t *in_bytes, uint32_t *inmps2, uint32_t *ise, uint32_t *sfn, int *zlp_waiting)
+{
+    *in_bytes = g_iso_in_bytes;
+    if (!g_started) {
+        *inmps2 = *ise = *sfn = 0;
+        *zlp_waiting = 0;
+        return;
+    }
+    *inmps2 = getreg32(BFLB_USB_BASE + USB_DEV_INMPS2_OFFSET);
+    *ise = getreg32(BFLB_USB_BASE + USB_DEV_ISE_OFFSET);
+    if (*ise != 0) {
+        putreg32(*ise, BFLB_USB_BASE + USB_DEV_ISE_OFFSET);
+    }
+    *sfn = getreg32(BFLB_USB_BASE + USB_DEV_SFN_OFFSET) & USB_SOFN_MASK;
+    *zlp_waiting = ep_in[2].zlp_deferred ? 1 : 0;
 }
 
 /* Variant P. Called by the monitor task every 250 ms. The host is "talking"
@@ -1336,6 +1661,7 @@ static void complete_out(uint8_t ep_addr, ep_state_t *ep, uint32_t len)
         bflb_l1c_dcache_invalidate_range(ep->buf, len);
     }
     DIAG(diag_cnt.usb_done_out[ep_addr & 0x0F]++;
+         if ((ep_addr & 0x0F) == 0 && len != 0 && ep->buf != NULL) { usbrec_out_data(ep->buf, len); }
          if ((ep_addr & 0x0F) == 3 && len != 0 && ep->buf != NULL) { diag_cnt.usb_out_report[ep->buf[0]]++; }
          if ((ep_addr & 0x0F) == 1) {
              if (len < ep->len) { diag_cnt.usb_iso_out_short++; }
@@ -1356,6 +1682,16 @@ void dcd_int_handler(uint8_t rhport)
     uint32_t const dev_intstatus = getreg32(BFLB_USB_BASE + USB_DEV_IGR_OFFSET);
     uint32_t status;
     DIAG(g_diag_last_irq_ms = (uint32_t)bflb_mtimer_get_time_ms());
+
+    /* Variant U: a deferred isochronous zero-length IN whose frame has
+     * passed. EP4's input reports alone interrupt every 4 ms; the main loop
+     * (bl616_dcd_poll) covers the rest. */
+    {
+        uint8_t const due = iso_zlp_take_due();
+        if (due != 0) {
+            iso_zlp_report(due, true);
+        }
+    }
 
     if (dev_intstatus & USB_INT_G0) {
         status = group_intstatus(0);
@@ -1418,6 +1754,13 @@ void dcd_int_handler(uint8_t rhport)
             for (uint8_t i = 1; i < EP_COUNT; i++) {
                 if (txz & (1u << (i - 1))) {
                     putreg32((1u << (i - 1)), BFLB_USB_BASE + USB_DEV_TXZ_OFFSET);
+                    if (ep_in[i].type == TUSB_XFER_ISOCHRONOUS) {
+                        /* Variant U: never requested for an isochronous IN
+                         * (iso_zlp_take_due completes those); a data
+                         * transfer may be running, so do not end it. */
+                        g_iso_tx0_ignored++;
+                        continue;
+                    }
                     ep_in[i].active = false;
                     DIAG(diag_cnt.usb_done_in[i]++; diag_iso_trace(true, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, 0));
                     dcd_event_xfer_complete(0, (uint8_t)(i | TUSB_DIR_IN_MASK), 0, XFER_RESULT_SUCCESS, true);
@@ -1507,7 +1850,7 @@ void dcd_int_handler(uint8_t rhport)
                 if (ep_in[ep_idx].active) {
                     ep_in[ep_idx].active = false;
                     uint32_t const n = ep_in[ep_idx].len - vdma_remain(fifo);
-                    DIAG(diag_cnt.usb_done_in[ep_idx]++;
+                    DIAG(diag_cnt.usb_done_in[ep_idx]++; if (ep_idx == 2) { g_iso_in_bytes += n; }
                          diag_iso_trace(true, (uint8_t)(ep_idx | TUSB_DIR_IN_MASK), n, ep_in[ep_idx].len));
                     dcd_event_xfer_complete(0, (uint8_t)(ep_idx | TUSB_DIR_IN_MASK), n, XFER_RESULT_SUCCESS, true);
                 } else if (ep_out[ep_idx].active) {

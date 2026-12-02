@@ -16,7 +16,7 @@ Stage 2 of the port:
 | Bond store | BTstack two-bank TLV in its own flash region (`board_haute.h`) |
 | USB to the PC | TinyUSB with this port's controller driver (`src/port/bl616/dcd_bl616.c`, adapted from the Bouffalo SDK's Apache-2.0 driver) |
 | Wake keyboard | Collections inside the DualSense HID interface (`src/port/bl616/usb_hid_bl616.cpp`), see below |
-| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker counts and CPU per task every second (`diag_audio.cpp`) |
+| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker and mic counts and CPU per task every second, and every 5 s the busiest code by address from a ~1 kHz program-counter sampler (`diag_audio.cpp`) |
 | Audio | Speaker and microphone, as on the other targets |
 
 CI builds the production image and publishes it inside the flasher EXE (see
@@ -24,16 +24,47 @@ Flash). The debug build presents the same device plus the log report.
 ## How it differs from the other targets
 
 - **One core.** The BL616 has a single E907. The audio worker that runs on a
-  second core elsewhere is a FreeRTOS task at the main loop's priority, and the
-  two busy loops share the core by time-slicing (`port::delay_us()` and the
-  transport poll yield).
+  second core elsewhere is a FreeRTOS task one priority above the main loop:
+  an Opus encode runs through. With nothing to do the worker blocks until a
+  producer queues work (`port::delay_us()`, `Queue::try_add`); with work it
+  takes one item, then blocks until the main loop has run a whole pass before
+  the next, at most 20 ms (`src/port/bl616/worker_sched_bl616.h`), so queued
+  work cannot hold USB and Bluetooth off for its sum. Sharing one priority and
+  time-slicing at the 1 ms tick, as before variant S, left the worker 42% of
+  the core: 52 of the 93.75 encodes a second it needs, with about 41 pcm
+  blocks a second dropped unencoded (variant R's log).
+- **Debug build: USB stays up after a reset.** The shared firmware hides the
+  USB device until a pad connects, and the log is read over USB, so after a
+  watchdog, stall or fault reset the previous boot's log could not be read
+  without pairing again. A debug boot that follows such a reset does not apply
+  those disconnects (`diag_probes.c`); a power-on boot behaves as production.
+- **The Opus frame path runs from RAM.** The CELT encoder's per-frame code
+  and constants, the static mode tables, `opus_encode_float`'s own frame code
+  and the mic decoder (`DS5_OPUS_RAM_MEMBERS` in `CMakeLists.txt`, about
+  109 KB of RAM code in all) are renamed into the SDK's `.tcm_code.*` sections
+  after the Opus library is built (`opus_to_ram.cmake`), so the linker places
+  them in RAM with the `PORT_FAST_FUNC` code. From XIP flash one encode took
+  2.3 M cycles for 0.55 M instructions (variant R); with only the encoder's
+  own objects in RAM, 1.6 M (variant T), still short of the 93.75 a second
+  the speaker needs. SILK and the analysis stay in flash (CELT-only,
+  complexity 0, never reach them). The debug build's log ring is 32 KB to
+  leave the heap room.
+- **An empty isochronous IN packet is completed by the driver.** TinyUSB's
+  audio driver arms a zero-length transfer on the mic endpoint when the stream
+  opens and moves on to samples only once it completes. Sent with the
+  controller's zero-length request, it never completed (variant T: armed 3
+  times, done 0 times, the request still pending at the next open), so the mic
+  endpoint never carried a sample. `dcd_bl616.c` now completes it itself one
+  frame later and never leaves the request set on an isochronous endpoint.
 - **The speaker FIFO is drained every pass.** The shared `audio_loop()` takes
   one 1 ms USB packet per call, which assumes a main loop of 1000+ passes a
   second. Here, while the worker encodes, the main loop gets about one pass per
   1 ms tick (760/s measured during a stream), and TinyUSB's overwritable
   speaker FIFO sat full, overwriting unread audio. A link-time wrapper
   (`src/port/bl616/audio_pump_bl616.cpp`) calls `audio_loop()` again while a
-  whole packet is waiting, up to the FIFO's eight.
+  whole packet is waiting, up to the FIFO's depth: 16 packets on this port
+  (`bl616_tusb_mem.h`), twice the shared default, because the main loop now
+  waits out whole encodes.
 - **The controller is not H4.** Bouffalo's controller library hands events back
   pre-split (command complete, command status, events, LE meta, ACL) without H4
   headers; the transport rebuilds them for BTstack, as Bouffalo's own host does.

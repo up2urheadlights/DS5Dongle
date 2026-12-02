@@ -92,6 +92,16 @@ void pico_cmd_set(uint8_t report_id, uint8_t const *buffer, uint16_t bufsize) {
         return;
     }
 
+#if ENABLE_REBOOT_BOOTSEL
+    if (report_id == 0xf6 && buffer[0] == PICO_CMD_REBOOT_BOOTSEL) {
+        printf("[CMD] Reboot to BOOTSEL\n");
+        if (port::has_bootloader_reboot()) {
+            port::reboot_to_bootloader(); // noreturn
+        }
+        return;
+    }
+#endif
+
     if (report_id == 0xfa) {
         printf("[HID] Receive 0xfa setting button remaps\n");
         set_button_remap(buffer, bufsize);

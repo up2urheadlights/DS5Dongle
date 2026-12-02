@@ -16,7 +16,7 @@ Stage 2 of the port:
 | Bond store | BTstack two-bank TLV in its own flash region (`board_haute.h`) |
 | USB to the PC | TinyUSB with this port's controller driver (`src/port/bl616/dcd_bl616.c`, adapted from the Bouffalo SDK's Apache-2.0 driver) |
 | Wake keyboard | Collections inside the DualSense HID interface (`src/port/bl616/usb_hid_bl616.cpp`), see below |
-| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, per-stage speaker and mic counts and CPU per task every second, and every 5 s the busiest code by address from a ~1 kHz program-counter sampler (`diag_audio.cpp`) |
+| Debug log | Debug build only (`-DebugLog`): the console, read over USB as HID feature report `0x4F`; kept in RAM across a watchdog or software reset, with fault capture, a main-loop stall check and 5 s counters (`diag_log.c`); while audio streams, every second the speaker blocks needed / encoded / dropped with the cycles each stage cost per block (`[w]`), the encoder's cost and CPU per task, and every 5 s the busiest code by address from a ~1 kHz program-counter sampler (`diag_audio.cpp`) |
 | Audio | Speaker and microphone, as on the other targets |
 
 CI builds the production image and publishes it inside the flasher EXE (see
@@ -47,8 +47,32 @@ Flash). The debug build presents the same device plus the log report.
   2.3 M cycles for 0.55 M instructions (variant R); with only the encoder's
   own objects in RAM, 1.6 M (variant T), still short of the 93.75 a second
   the speaker needs. SILK and the analysis stay in flash (CELT-only,
-  complexity 0, never reach them). The debug build's log ring is 32 KB to
-  leave the heap room.
+  complexity 0, never reach them).
+- **So do the per-packet paths.** Moving the encoder was not enough: with busy
+  audio the core was still full and 15-18 of the 93.75 blocks a second were
+  never encoded (variant V). Per 10.67 ms block the core has 3.33 M cycles;
+  the worker needed 1.78 M, the main loop took 1.10 M at 0.12 instructions a
+  cycle and the Bluetooth controller 0.66 M at 0.04, both out of flash, where
+  a cache miss costs about a microsecond and every encode empties the cache.
+  So what runs between two encodes is in RAM too (`sections_to_ram.cmake`,
+  the lists in `CMakeLists.txt`, 44 KB): FreeRTOS's trap entry, context
+  switch, tick and queues; the USB controller driver and TinyUSB's task, FIFO,
+  audio read and HID report; the Bluetooth transport, BTstack's run loop and
+  the ACL path of L2CAP and HCI; what the main loop calls every pass and what
+  runs for every input report; the controller library's kernel (a copy of the
+  SDK's prebuilt library with those members renamed is linked in its place);
+  `cosf`, `floorf` and libgcc's count-leading-zeros; and `memcpy`, `memset`
+  and `memmove` (`src/ram_mem.c` under `--wrap`). RAM code is 156 KB in all;
+  the heap at link time 117 KB. The debug build keeps its log ring at 8 KB and
+  its other large buffers in the 32 KB of "wifi" RAM to leave the heap room.
+- **Haptics without double arithmetic.** The shared `audio_loop()` takes the
+  haptics channels from 48 kHz to 3 kHz with `WDL_Resampler`, whose position
+  and interpolation are in double precision: library calls on this core's
+  single-precision FPU, for every 1 ms packet. At a ratio of exactly 16 with
+  linear interpolation every output is an input sample, so a link-time wrapper
+  (`src/port/bl616/haptics_decimate_bl616.cpp`) does the same bookkeeping in
+  whole numbers (`tests/test_haptics_decimate.py`: the same samples as WDL,
+  bit for bit) and passes any other configuration on to WDL.
 - **An empty isochronous IN packet is completed by the driver.** TinyUSB's
   audio driver arms a zero-length transfer on the mic endpoint when the stream
   opens and moves on to samples only once it completes. Sent with the
@@ -89,11 +113,13 @@ Flash). The debug build presents the same device plus the log report.
   board.
 - **Four endpoints.** The controller has EP1-4 besides EP0, one direction per
   number, and the DualSense uses all four (`0x01` speaker, `0x82` mic,
-  `0x03`/`0x84` HID). So the wake keyboard and the consumer/system control
-  become extra top-level collections in the DualSense HID interface (report IDs
-  `0x40`-`0x42`, which no DualSense report uses) instead of interfaces of their
-  own, and in keyboard-only mode the keyboard moves to EP `0x81`. The adapter's
-  original firmware does the same in its DualSense mode. The shared sources are
+  `0x03`/`0x84` HID). So the wake keyboard, consumer control and the touchpad
+  mouse become extra top-level collections in the DualSense HID interface
+  (report IDs `0x40`, `0x41` and `0x43`, which no DualSense report uses)
+  instead of interfaces of their own. In the keyboard-only modes, which have
+  no audio, the keyboard moves to EP `0x81` and the sleep-on-dock mode's
+  System Control interface to EP `0x82`. The adapter's original firmware puts
+  a keyboard and a mouse in its DualSense HID interface the same way. The shared sources are
   unchanged: the layout is applied by link-time wrappers around the TinyUSB
   descriptor and report calls. There is no endpoint for a CDC port, so the debug
   log is a HID feature report instead.
